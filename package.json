@@ -1,0 +1,118 @@
+{
+  "name": "creppy",
+  "private": true,
+  "version": "2.0.0",
+  "description": "Creppy — Sistema de gestión de restaurante",
+  "type": "module",
+  "main": "main.cjs",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "vite": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist",
+    "lint": "tsc --noEmit",
+    "electron": "electron .",
+    "electron:dev": "node scripts/electron-dev.cjs",
+    "build:server": "esbuild server.ts --bundle --platform=node --target=node20 --outfile=server.bundle.cjs --format=cjs --packages=external --external:vite",
+    "build:electron": "npm run build:server && npm run build && electron-builder",
+    "build:win": "npm run build:server && npm run build && electron-builder --win",
+    "build:win:portable": "npm run build:server && npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "py.creppy.gestionrestaurante",
+    "productName": "Creppy",
+    "asar": false,
+    "icon": "public/logo.png",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "dist/**/*",
+      "server.bundle.cjs",
+      "public/**/*",
+      "node_modules/**/*",
+      "!node_modules/electron/**/*",
+      "!node_modules/electron-builder/**/*",
+      "!node_modules/typescript/**/*",
+      "!node_modules/tsx/**/*",
+      "!node_modules/esbuild/**/*",
+      "!node_modules/autoprefixer/**/*",
+      "!node_modules/tailwindcss/**/*",
+      "!node_modules/concurrently/**/*",
+      "!node_modules/wait-on/**/*"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "public/logo.png"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Office",
+      "icon": "public/logo.png"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.business",
+      "icon": "public/logo.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "public/logo.png",
+      "uninstallerIcon": "public/logo.png",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
+  "dependencies": {
+    "@google/genai": "^1.29.0",
+    "@tailwindcss/vite": "^4.1.14",
+    "@types/cors": "^2.8.19",
+    "@types/mongoose": "^5.11.96",
+    "@vitejs/plugin-react": "^5.0.4",
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "mongoose": "^9.3.3",
+    "motion": "^12.23.24",
+    "qrcode.react": "^4.2.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "recharts": "^3.8.1",
+    "socket.io": "^4.8.3",
+    "socket.io-client": "^4.8.3",
+    "vite": "^6.2.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-react-swc": "^4.3.1",
+    "autoprefixer": "^10.4.21",
+    "concurrently": "^9.1.0",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2",
+    "wait-on": "^8.0.1"
+  }
+}

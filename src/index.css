@@ -1,0 +1,61 @@
+@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Pacifico&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Poppins", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Pacifico", cursive;
+  
+  --color-lila: #9b7bdc;
+  --color-lila-suave: #f3effc;
+  --color-lila-oscuro: #7a5fc7;
+  --color-amarillo: #FFD54F;
+}
+
+@layer base {
+  body {
+    @apply bg-gray-50 text-gray-900 font-sans;
+  }
+}
+
+.glass {
+  @apply bg-white/80 backdrop-blur-md border border-white/20 shadow-xl;
+}
+
+.btn-primary {
+  @apply bg-lila text-white px-4 py-2 rounded-xl font-semibold transition-all hover:bg-lila-oscuro active:scale-95 shadow-md;
+}
+
+.btn-secondary {
+  @apply bg-lila-suave text-lila-oscuro px-4 py-2 rounded-xl font-semibold transition-all hover:bg-lila/20 active:scale-95;
+}
+
+.card {
+  @apply bg-white p-4 rounded-2xl shadow-sm border border-gray-100;
+}
+
+.input-base {
+  @apply w-full border-2 border-gray-100 rounded-xl px-3 py-2.5 text-sm font-semibold text-gray-700 outline-none focus:ring-2 focus:ring-lila/40 focus:border-lila transition-all bg-white;
+
+}
+
+/* Scrollbar siempre visible (Windows 10 oculta la nativa por defecto) */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #9b7bdc #f3effc;
+}
+.custom-scrollbar::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: #f3effc;
+  border-radius: 8px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #9b7bdc;
+  border-radius: 8px;
+  border: 2px solid #f3effc;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #7a5fc7;
+}
