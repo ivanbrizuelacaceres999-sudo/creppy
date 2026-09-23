@@ -9,7 +9,14 @@ const ActiveDeliverySchema = new mongoose.Schema({
   numero: {
     type: Number,
     required: true,
-    unique: true,
+  },
+
+  // 'creppy' | 'senor-mostaza' — cada local tiene su propio grid de delivery.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
   },
 
   // Pedidos del delivery. Misma estructura que mesas (filas).
@@ -32,6 +39,8 @@ const ActiveDeliverySchema = new mongoose.Schema({
   collection: 'deliveryactivos',
   timestamps: true,
 });
+
+ActiveDeliverySchema.index({ numero: 1, local: 1 }, { unique: true });
 
 export const ActiveDelivery = mongoose.model('ActiveDelivery', ActiveDeliverySchema, 'deliveryactivos');
 
@@ -84,7 +93,14 @@ const ActiveRetiroSchema = new mongoose.Schema({
   numero: {
     type: Number,
     required: true,
-    unique: true,
+  },
+
+  // 'creppy' | 'senor-mostaza' — cada local tiene su propio grid de retiros.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
   },
 
   // Nombre del cliente que va a retirar
@@ -101,5 +117,7 @@ const ActiveRetiroSchema = new mongoose.Schema({
   collection: 'retirosactivos',
   timestamps: true,
 });
+
+ActiveRetiroSchema.index({ numero: 1, local: 1 }, { unique: true });
 
 export const ActiveRetiro = mongoose.model('ActiveRetiro', ActiveRetiroSchema, 'retirosactivos');

@@ -1,7 +1,25 @@
+// Locales físicos — comparten menú y stock, pero caja/ganancias/historial
+// son separados por local. El valor 'senor-mostaza' es interno (así queda
+// guardado en la base) — el nombre que ve el usuario es solo LOCAL_LABELS,
+// que cambió de "Señor Mostaza" a "Sgt. Pepper's" sin tocar el dato.
+export type Local = 'creppy' | 'senor-mostaza';
+export const LOCAL_LABELS: Record<Local, string> = {
+  creppy: 'Creppy',
+  'senor-mostaza': "Sgt. Pepper's",
+};
+
 export interface MenuItem {
   nombre: string;
   precio: number;
   categoria: string;
+  localOrigen?: Local;
+  // Costos del producto — necesarios para calcular la ganancia real al
+  // cerrar un pedido (ver "lineas" en handleEnviarAlCierre de Mesas/Delivery).
+  // Sin estos campos, costoInsumosUnitario siempre da 0 y toda venta se
+  // registra con ganancia = precio de venta completo.
+  costoInsumos?: number;
+  costoTotalProduccion?: number;
+  tipo?: 'simple' | 'combo';
 }
 
 export interface OrderItem {
@@ -13,6 +31,8 @@ export interface OrderItem {
   precioUnit: number;
   estado: 'Pendiente' | 'Cocina' | 'Listo' | 'Entregado';
   enviadoAt?: string;
+  // Usuario (mozo) que cargó el ítem.
+  cargadoPor?: string;
   // Cuentas separadas
   clienteId?: string;
   itemPadreId?: string;
@@ -60,7 +80,7 @@ export interface Retiro {
 
 export interface KitchenOrder {
   _id: string;
-  tipo: 'mesa' | 'delivery' | 'retiro';
+  tipo: 'mesa' | 'delivery' | 'retiro' | 'venta';
   referencia: string;
   items: {
     itemId?: string;
@@ -83,6 +103,7 @@ export interface CashRegisterRecord {
   totalEfectivo: number;
   totalTransferencia: number;
   totalTarjeta: number;
+  totalTarjetaSocio: number;
   totalQR: number;
   totalSinDefinir: number;
   totalGeneral: number;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Package, Plus, Pencil, Trash2, Search, X, Check, FlaskConical } from 'lucide-react';
-import { api } from '../api';
+import { api, socket, invalidarCacheCatalogo } from '../api';
 
 interface Insumo {
   _id: string;
@@ -21,6 +21,8 @@ const UNIDADES = [
 ];
 
 const formatGs = (n: number) => Math.round(n).toLocaleString('es-PY');
+// Ignora mayúsculas/minúsculas y acentos ("jamon" encuentra "Jamón").
+const normalizar = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().trim();
 
 const fmtInput = (raw: string) => {
   const digits = raw.replace(/\D/g, '');
@@ -47,6 +49,13 @@ export default function Insumos() {
   const [confirmandoId, setConfirmandoId] = useState<string | null>(null);
 
   useEffect(() => { cargarInsumos(); }, []);
+
+  // Si otro dispositivo edita insumos, se refleja acá sin recargar.
+  useEffect(() => {
+    const handler = () => { invalidarCacheCatalogo(); cargarInsumos(); };
+    socket.on('insumos-cambiados', handler);
+    return () => { socket.off('insumos-cambiados', handler); };
+  }, []);
 
   const cargarInsumos = async () => {
     try {
@@ -113,7 +122,7 @@ export default function Insumos() {
 
   // ── FIX velocidad: useMemo evita recalcular en cada render ──
   const filtrados = useMemo(() =>
-    insumos.filter(i => i.nombre.toLowerCase().includes(busqueda.toLowerCase())),
+    insumos.filter(i => normalizar(i.nombre).includes(normalizar(busqueda))),
     [insumos, busqueda]
   );
 

@@ -11,6 +11,14 @@ const CashRegisterSchema = new mongoose.Schema({
     required: true,
   },
 
+  // 'creppy' | 'senor-mostaza' — caja, ganancias e historial separados por local.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
+  },
+
   // Monto inicial. null = caja NO abierta aún.
   cajaInicial: {
     type: Number,
@@ -22,6 +30,7 @@ const CashRegisterSchema = new mongoose.Schema({
   totalQR:            { type: Number, default: 0 },
   totalTransferencia: { type: Number, default: 0 },
   totalTarjeta:       { type: Number, default: 0 },
+  totalTarjetaSocio:  { type: Number, default: 0 },
   totalSinDefinir:    { type: Number, default: 0 },
 
   // Suma de todos los métodos
@@ -53,6 +62,12 @@ const CashRegisterSchema = new mongoose.Schema({
     default: [],
   },
 
+  // Snapshot de ventas de mostrador cerradas en el día (Sgt. Pepper's)
+  ventas: {
+    type: [mongoose.Schema.Types.Mixed],
+    default: [],
+  },
+
   // Retiros de efectivo del día
   retiros: {
     type: [
@@ -80,5 +95,9 @@ const CashRegisterSchema = new mongoose.Schema({
   collection: 'cierres',
   timestamps: true,
 });
+
+// Índice de consulta (no unique — un mismo local puede tener más de un
+// cierre el mismo día si se reabre la caja después de cerrarla).
+CashRegisterSchema.index({ local: 1, fecha: 1 });
 
 export const CashRegister = mongoose.model('CashRegister', CashRegisterSchema, 'cierres');

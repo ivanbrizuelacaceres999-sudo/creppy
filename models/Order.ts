@@ -6,9 +6,11 @@ import mongoose from 'mongoose';
 // =====================================================
 const KitchenOrderSchema = new mongoose.Schema({
   // 'mesa' = pedido de salón | 'delivery' = a domicilio | 'retiro' = pasa a buscar
+  // 'venta' = mostrador rápido (Sgt. Pepper's) — sin documento activo asociado,
+  // se cobra y cierra al toque (ver POST /api/cierres/venta)
   tipo: {
     type: String,
-    enum: ['mesa', 'delivery', 'retiro'],
+    enum: ['mesa', 'delivery', 'retiro', 'venta'],
     default: 'mesa',
   },
 
@@ -17,6 +19,16 @@ const KitchenOrderSchema = new mongoose.Schema({
     type: String,
     required: true,
     index: true,
+  },
+
+  // 'creppy' | 'senor-mostaza' — de qué local vino el pedido. Cocina es
+  // compartida (no se filtra), pero hace falta para no confundir "Mesa 5"
+  // de un local con "Mesa 5" del otro, y para el badge en pantalla.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
   },
 
   items: [{

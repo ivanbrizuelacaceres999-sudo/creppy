@@ -22,6 +22,8 @@ import { KitchenOrder } from './models/Order.js';
 import { Reservation } from './models/Reservation.js';
 import { CashRegister } from './models/CashRegister.js';
 import { Evento } from './models/Evento.js';
+import { VentaContador } from './models/VentaContador.js';
+import { Log } from './models/Log.js';
 
 dotenv.config();
 
@@ -39,7 +41,7 @@ async function startServer() {
     cors: { origin: '*' }
   });
 
-  const PORT = 3001;
+  const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
   const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/restaurante';
 
   // ─── Helper de fecha ─────────────────────────────────────
@@ -52,9 +54,16 @@ async function startServer() {
     const yyyy = d.getFullYear();
     return `${dd}/${mm}/${yyyy}`;
   };
+  // ─── Locales ─────────────────────────────────────────────
+  const LOCALES = ['creppy', 'senor-mostaza'] as const;
+
   try {
     await mongoose.connect(MONGODB_URI);
     console.log('✅ MongoDB conectado');
+    await migrateLocalField();
+    await ActiveTable.syncIndexes();
+    await ActiveDelivery.syncIndexes();
+    await ActiveRetiro.syncIndexes();
     await seedMesas();
     await seedDeliveries();
     await seedRetiros();
@@ -65,6 +74,192 @@ async function startServer() {
 
   app.use(cors());
   app.use(express.json());
+
+  // ─── Logs: errores y auditoría (colección "logs") ────────
+  // Quién hizo cada pedido viene en los headers X-Usuario / X-Rol que manda
+  // la app (ver apiFetch en src/api.ts). Registrar un log nunca rompe ni
+  // demora la respuesta: se guarda en segundo plano y si falla solo avisa
+  // por consola.
+  const DIAS_LOG_ERROR = 180;
+  const recortar = (v: any, max = 4000) => {
+    try {
+      const s = JSON.stringify(v);
+      return s && s.length > max ? s.slice(0, max) + '…' : v;
+    } catch { return '[no serializable]'; }
+  };
+  const sinPassword = (b: any) => {
+    if (!b || typeof b !== 'object') return b;
+    const { password, ...resto } = b;
+    return resto;
+  };
+  const headerTexto = (req: any, nombre: string) => {
+    try { return decodeURIComponent(req?.get?.(nombre) || ''); } catch { return ''; }
+  };
+  const registrarLog = (req: any, datos: Record<string, any>) => {
+    const esError = datos.tipo === 'error';
+    Log.create({
+      usuario:   headerTexto(req, 'x-usuario'),
+      rol:       headerTexto(req, 'x-rol'),
+      metodo:    req?.method || '',
+      ruta:      String(req?.originalUrl || '').split('?')[0],
+      ip:        req?.ip || '',
+      userAgent: req?.get?.('user-agent') || '',
+      ...datos,
+      expiraEn:  esError ? new Date(Date.now() + DIAS_LOG_ERROR * 86400000) : null,
+    }).catch((e: any) => console.error('⚠️  No se pudo guardar el log:', e?.message));
+  };
+
+  // Acciones que quedan en auditoría cuando salen bien. El id de la URL se
+  // saca del path: este middleware corre antes del router (no hay req.params).
+  const idDeRuta = (req: any) => String(req.path).split('/').pop() || '';
+  const AUDITORIA: { metodo: string; ruta: RegExp; accion: string; detalle?: (req: any, resp: any) => any; referencia?: (req: any) => string }[] = [
+    { metodo: 'POST',   ruta: /^\/api\/usuarios$/,         accion: 'USUARIO_CREADO',     detalle: r => ({ username: r.body?.username, rol: r.body?.rol }) },
+    { metodo: 'PUT',    ruta: /^\/api\/usuarios\/[^/]+$/,  accion: 'USUARIO_MODIFICADO', detalle: r => ({ id: idDeRuta(r), username: r.body?.username, rol: r.body?.rol, activo: r.body?.activo, cambioPassword: Boolean(r.body?.password) }) },
+    { metodo: 'DELETE', ruta: /^\/api\/usuarios\/[^/]+$/,  accion: 'USUARIO_ELIMINADO',  detalle: r => ({ id: idDeRuta(r) }) },
+    { metodo: 'POST',   ruta: /^\/api\/productos$/,        accion: 'PRODUCTO_CREADO',    detalle: r => ({ producto: r.body?.nombre, categoria: r.body?.categoria, precioVenta: r.body?.precioVenta }), referencia: r => String(r.body?.nombre || '') },
+    { metodo: 'POST',   ruta: /^\/api\/cierres\/inicial$/, accion: 'CAJA_ABIERTA',       detalle: r => ({ montoInicial: Number(r.body?.cajaInicial ?? r.body?.monto) }) },
+    { metodo: 'POST',   ruta: /^\/api\/cierres\/cerrar$/,  accion: 'CAJA_CERRADA' },
+    { metodo: 'POST',   ruta: /^\/api\/cierres\/retiro$/,  accion: 'RETIRO_DINERO',      detalle: r => ({ monto: Number(r.body?.monto), descripcion: r.body?.descripcion }) },
+    { metodo: 'POST',   ruta: /^\/api\/cierres\/ingreso$/, accion: 'INGRESO_DINERO',     detalle: r => ({ monto: Number(r.body?.monto), descripcion: r.body?.descripcion }) },
+    { metodo: 'POST',   ruta: /^\/api\/costos\/config$/,   accion: 'CONFIG_COSTOS_MODIFICADA', detalle: r => recortar(r.body) },
+    { metodo: 'POST',   ruta: /^\/api\/tickets$/,          accion: 'COBRO_REGISTRADO',
+      referencia: r => String(r.body?.referencia ?? ''),
+      detalle: (r, resp) => ({
+        ticketId: resp?._id, canal: r.body?.canal, subtotal: r.body?.subtotal, descuento: r.body?.descuento,
+        totalCobrado: r.body?.totalCobrado, pagos: r.body?.pagos, lineas: (r.body?.lineas || []).length,
+        cliente: r.body?.cliente?.nombre || '',
+      }) },
+  ];
+
+  app.use((req: any, res: any, next: any) => {
+    if (!String(req.path).startsWith('/api/') || req.path === '/api/logs') return next();
+    let respuesta: any;
+    const jsonOriginal = res.json.bind(res);
+    res.json = (body: any) => { respuesta = body; return jsonOriginal(body); };
+
+    res.on('finish', () => {
+      const status = res.statusCode;
+      const local = String(req.body?.local || req.query?.local || '');
+
+      if (status >= 500) {
+        if (res.locals.errorRegistrado) return;
+        registrarLog(req, {
+          tipo: 'error', nivel: 'error', accion: 'ERROR_SERVIDOR', status, local,
+          mensaje: String(respuesta?.error || respuesta?.message || `HTTP ${status}`),
+          detalle: { respuesta: recortar(respuesta), body: recortar(sinPassword(req.body)) },
+        });
+        return;
+      }
+      if (req.method === 'POST' && req.path === '/api/login') {
+        const exito = Boolean(respuesta?.success);
+        registrarLog(req, {
+          tipo: 'auditoria', accion: exito ? 'LOGIN' : 'LOGIN_FALLIDO', nivel: exito ? 'info' : 'warn', status,
+          usuario: String(req.body?.username || ''), rol: exito ? String(respuesta?.rol || '') : '',
+          mensaje: exito ? '' : String(respuesta?.message || ''),
+        });
+        return;
+      }
+      if (req.method === 'POST' && req.path === '/api/tickets' && respuesta?.code === 'CAJA_CERRADA') {
+        registrarLog(req, {
+          tipo: 'auditoria', accion: 'COBRO_RECHAZADO_CAJA_CERRADA', nivel: 'warn', status, local,
+          referencia: String(req.body?.referencia ?? ''), detalle: { canal: req.body?.canal, totalCobrado: req.body?.totalCobrado },
+        });
+        return;
+      }
+      if (req.method === 'POST' && req.path === '/api/imprimir-remoto' && respuesta?.ok === false) {
+        registrarLog(req, { tipo: 'auditoria', accion: 'COMANDA_SIN_IMPRESORA', nivel: 'warn', status, mensaje: String(respuesta?.motivo || '') });
+        return;
+      }
+      if (status >= 400 || respuesta?.ok === false || respuesta?.success === false) return;
+
+      const regla = AUDITORIA.find(a => a.metodo === req.method && a.ruta.test(req.path));
+      if (!regla) return;
+      registrarLog(req, {
+        tipo: 'auditoria', accion: regla.accion, status, local,
+        referencia: regla.referencia ? regla.referencia(req) : '',
+        detalle: regla.detalle ? regla.detalle(req, respuesta) : {},
+      });
+    });
+    next();
+  });
+
+  // Errores que no atrapó ningún try/catch.
+  process.on('unhandledRejection', (razon: any) => {
+    console.error('❌ Promesa rechazada sin manejar:', razon);
+    registrarLog(null, {
+      tipo: 'error', nivel: 'error', accion: 'ERROR_NO_CONTROLADO',
+      mensaje: String(razon?.message || razon), detalle: { stack: String(razon?.stack || '').slice(0, 4000) },
+    });
+  });
+  process.on('uncaughtException', (err: any) => {
+    console.error('❌ Excepción no controlada:', err);
+    registrarLog(null, {
+      tipo: 'error', nivel: 'error', accion: 'EXCEPCION_NO_CONTROLADA',
+      mensaje: String(err?.message || err), detalle: { stack: String(err?.stack || '').slice(0, 4000) },
+    });
+    // Igual que sin este handler el proceso termina, pero dando tiempo a
+    // que el log llegue a la base.
+    setTimeout(() => process.exit(1), 1000);
+  });
+
+  // Eventos que registra la app (ítems eliminados, errores de pantalla).
+  app.post('/api/logs', (req, res) => {
+    const b = req.body || {};
+    const tipo = b.tipo === 'error' ? 'error' : 'auditoria';
+    const accion = String(b.accion || '').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 60);
+    if (!accion) return res.status(400).json({ ok: false });
+    registrarLog(req, {
+      tipo, accion, origen: 'cliente',
+      nivel: tipo === 'error' ? 'error' : (b.nivel === 'warn' ? 'warn' : 'info'),
+      mensaje: String(b.mensaje || '').slice(0, 1000),
+      local: String(b.local || '').slice(0, 30),
+      referencia: String(b.referencia ?? '').slice(0, 100),
+      detalle: recortar(b.detalle ?? {}),
+    });
+    res.json({ ok: true });
+  });
+
+  // Consulta para auditoría. Los filtros se fuerzan a texto: evita que un
+  // query string arme operadores de Mongo (ej. ?usuario[$ne]=x).
+  app.get('/api/logs', async (req, res) => {
+    try {
+      const q: any = req.query;
+      const filtro: any = {};
+      for (const campo of ['tipo', 'accion', 'usuario', 'local', 'referencia']) {
+        if (q[campo] !== undefined && q[campo] !== '') filtro[campo] = String(q[campo]);
+      }
+      if (q.desde || q.hasta) {
+        filtro.createdAt = {};
+        if (q.desde) filtro.createdAt.$gte = new Date(String(q.desde));
+        if (q.hasta) filtro.createdAt.$lte = new Date(String(q.hasta));
+      }
+      const limite = Math.min(500, Math.max(1, Number(q.limite) || 100));
+      const logs = await Log.find(filtro).sort({ createdAt: -1 }).limit(limite).lean();
+      res.json({ ok: true, logs });
+    } catch {
+      res.status(500).json({ ok: false, logs: [] });
+    }
+  });
+
+  // Helper: atribuir todo lo que no tenga "local" (datos históricos, de
+  // antes de que existiera el multi-local) al local original, Creppy.
+  // Idempotente — se puede correr en cada boot sin duplicar nada.
+  async function migrateLocalField() {
+    try {
+      await Promise.all([
+        ActiveTable.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        ActiveDelivery.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        ActiveRetiro.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        CashRegister.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        Ticket.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        KitchenOrder.updateMany({ local: { $exists: false } }, { $set: { local: 'creppy' } }),
+        Product.updateMany({ localOrigen: { $exists: false } }, { $set: { localOrigen: 'creppy' } }),
+      ]);
+      console.log('🏷️  Migración de "local" completada (datos viejos → creppy)');
+    } catch (err) {
+      console.error('Error en migrateLocalField:', err);
+    }
+  }
 
   // Helper: Seed admin user if none exists
   async function seedAdmin() {
@@ -91,69 +286,78 @@ async function startServer() {
     }
   }
 
-  // Helper: Seed mesas fijas 1–40 (1-20 Salón, 21-40 Patio)
+  // Helper: Seed mesas fijas 1–40 por local (1-20 Salón, 21-40 Patio)
   async function seedMesas() {
-    for (let i = 1; i <= 40; i++) {
-      await ActiveTable.findOneAndUpdate(
-        { numero: i },
-        {
-          $setOnInsert: {
-            numero: i,
-            estado: "cerrada",
-            filas: [],
-            pagos: [],
-            usuario: "",
-            ultimaActualizacion: new Date(),
+    for (const local of LOCALES) {
+      for (let i = 1; i <= 40; i++) {
+        await ActiveTable.findOneAndUpdate(
+          { numero: i, local },
+          {
+            $setOnInsert: {
+              numero: i,
+              local,
+              estado: "cerrada",
+              filas: [],
+              pagos: [],
+              usuario: "",
+              ultimaActualizacion: new Date(),
+            },
           },
-        },
-        { upsert: true }
-      );
+          { upsert: true }
+        );
+      }
     }
-    console.log('🌱 Mesas inicializadas (1-40)');
+    console.log('🌱 Mesas inicializadas (1-40) para cada local');
   }
 
-  // Helper: Seed deliveries fijos 1-7 (grid fijo)
+  // Helper: Seed deliveries fijos 1-7 por local (grid fijo)
   async function seedDeliveries() {
-    for (let i = 1; i <= 7; i++) {
-      await ActiveDelivery.findOneAndUpdate(
-        { numero: i },
-        {
-          $setOnInsert: {
-            numero: i,
-            filas: [],
-            pagos: [],
-            usuario: '',
-            nombre: '',
-            telefono: '',
-            direccion: '',
+    for (const local of LOCALES) {
+      for (let i = 1; i <= 7; i++) {
+        await ActiveDelivery.findOneAndUpdate(
+          { numero: i, local },
+          {
+            $setOnInsert: {
+              numero: i,
+              local,
+              filas: [],
+              pagos: [],
+              usuario: '',
+              nombre: '',
+              telefono: '',
+              direccion: '',
+            },
           },
-        },
-        { upsert: true }
-      );
+          { upsert: true }
+        );
+      }
     }
-    console.log('🌱 Deliveries inicializados (1-7)');
+    console.log('🌱 Deliveries inicializados (1-7) para cada local');
   }
 
-  // Helper: Seed retiros fijos 1-7 (grid fijo, igual que delivery)
+  // Helper: Seed retiros fijos 1-7 por local (grid fijo, igual que delivery)
   async function seedRetiros() {
-    for (let i = 1; i <= 7; i++) {
-      await ActiveRetiro.findOneAndUpdate(
-        { numero: i },
-        {
-          $setOnInsert: {
-            numero: i,
-            filas: [],
-            pagos: [],
-            usuario: '',
-            clienteNombre: '',
-            clienteTelefono: '',
-            abiertaEn: null,
+    for (const local of LOCALES) {
+      for (let i = 1; i <= 7; i++) {
+        await ActiveRetiro.findOneAndUpdate(
+          { numero: i, local },
+          {
+            $setOnInsert: {
+              numero: i,
+              local,
+              filas: [],
+              pagos: [],
+              usuario: '',
+              clienteNombre: '',
+              clienteTelefono: '',
+              abiertaEn: null,
+            },
           },
-        },
-        { upsert: true }
-      );
+          { upsert: true }
+        );
+      }
     }
-    console.log('🌱 Retiros inicializados (1-7)');
+    console.log('🌱 Retiros inicializados (1-7) para cada local');
   }
 
   // --- API ROUTES ---
@@ -243,7 +447,19 @@ async function startServer() {
 
   app.put('/api/productos/:id', async (req, res) => {
     try {
-      await Product.findByIdAndUpdate(req.params.id, req.body);
+      // findByIdAndUpdate devuelve el documento de ANTES del cambio.
+      const antes: any = await Product.findByIdAndUpdate(req.params.id, req.body);
+      if (antes) {
+        const cambioPrecio = req.body?.precioVenta !== undefined && Number(req.body.precioVenta) !== Number(antes.precioVenta);
+        registrarLog(req, {
+          tipo: 'auditoria', accion: cambioPrecio ? 'PRECIO_MODIFICADO' : 'PRODUCTO_MODIFICADO', referencia: antes.nombre,
+          detalle: {
+            producto: antes.nombre,
+            campos: Object.keys(req.body || {}),
+            ...(cambioPrecio ? { precioAntes: antes.precioVenta, precioDespues: Number(req.body.precioVenta) } : {}),
+          },
+        });
+      }
       io.emit('productos-cambiados');
       res.json({ ok: true });
     } catch (err) { res.status(500).json({ ok: false }); }
@@ -251,7 +467,13 @@ async function startServer() {
 
   app.delete('/api/productos/:id', async (req, res) => {
     try {
-      await Product.findByIdAndDelete(req.params.id);
+      const borrado: any = await Product.findByIdAndDelete(req.params.id);
+      if (borrado) {
+        registrarLog(req, {
+          tipo: 'auditoria', accion: 'PRODUCTO_ELIMINADO', referencia: borrado.nombre,
+          detalle: { producto: borrado.nombre, categoria: borrado.categoria, precioVenta: borrado.precioVenta },
+        });
+      }
       io.emit('productos-cambiados');
       res.json({ ok: true });
     } catch (err) { res.status(500).json({ ok: false }); }
@@ -273,9 +495,19 @@ async function startServer() {
   });
 
   // Tables
+  // Helper: local desde query/body, con fallback a 'creppy' (retrocompatible)
+  const localDe = (v: any): 'creppy' | 'senor-mostaza' => (v === 'senor-mostaza' ? 'senor-mostaza' : 'creppy');
+
+  // Caja abierta = sin cerrar Y con monto inicial cargado (cajaInicial null
+  // significa que todavía no se abrió — mismo criterio que la pantalla Caja).
+  // Sin caja abierta no se puede cobrar: el pago no tendría dónde sumarse.
+  const filtroCajaAbierta = (local: string): any => ({ cerrado: false, local, cajaInicial: { $ne: null } });
+  const CANALES_CON_COBRO = ['mesa', 'delivery', 'retiro', 'venta'];
+
   app.get('/api/mesas', async (req, res) => {
     try {
-      const mesas = await ActiveTable.find({}).lean();
+      const local = localDe(req.query.local);
+      const mesas = await ActiveTable.find({ local }).lean();
       const map: any = {};
       mesas.forEach((m: any) => (map[m.numero] = m));
 
@@ -284,6 +516,7 @@ async function startServer() {
         const m = map[i];
         result.push({
           numero: i,
+          local,
           estado: m?.estado || "cerrada",
           filas: m?.filas || [],
           pagos: m?.pagos || [],
@@ -301,11 +534,12 @@ async function startServer() {
 
   app.post('/api/mesas', async (req, res) => {
     const { numero, filas, pagos, usuario, descuento, clientes, cliente } = req.body;
+    const local = localDe(req.body.local);
     try {
       const num = Number(numero);
 
       // Buscar la mesa actual para saber si ya tenía abiertaEn
-      const mesaActual = await ActiveTable.findOne({ numero: num });
+      const mesaActual = await ActiveTable.findOne({ numero: num, local });
       const yaAbierta  = mesaActual?.abiertaEn != null;
       const tieneFilas = Array.isArray(filas) && filas.length > 0;
 
@@ -335,7 +569,7 @@ async function startServer() {
       }
 
       const mesa = await ActiveTable.findOneAndUpdate(
-        { numero: num },
+        { numero: num, local },
         update,
         { upsert: true, new: true }
       );
@@ -349,13 +583,14 @@ async function startServer() {
 
   app.delete('/api/mesas/:numero', async (req, res) => {
     const numero = parseInt(req.params.numero);
+    const local  = localDe(req.query.local);
     if (isNaN(numero)) return res.status(400).json({ ok: false, message: 'Número inválido' });
 
     try {
       // Resetear todo: estado, filas, pagos, usuario, timestamps
       // Si no se resetean abiertaEn/cerradaEn la próxima apertura hereda timestamps viejos
       await ActiveTable.updateOne(
-        { numero },
+        { numero, local },
         {
           $set: {
             estado: "cerrada",
@@ -375,7 +610,7 @@ async function startServer() {
       // Cerrar también cualquier KitchenOrder pendiente de esta mesa
       // (pedidos huérfanos en cocina si nunca se marcaron como listos)
       await KitchenOrder.updateMany(
-        { tipo: 'mesa', referencia: String(numero), listo: false },
+        { tipo: 'mesa', referencia: String(numero), local, listo: false },
         { $set: { listo: true } }
       );
 
@@ -389,16 +624,18 @@ async function startServer() {
 
   // Deliveries
   app.get('/api/deliveries', async (req, res) => {
-    const deliveries = await ActiveDelivery.find().sort({ numero: 1 }).lean();
+    const local = localDe(req.query.local);
+    const deliveries = await ActiveDelivery.find({ local }).sort({ numero: 1 }).lean();
     res.json(deliveries);
   });
 
   app.post('/api/deliveries', async (req, res) => {
     const data = req.body;
+    const local = localDe(data.local);
     try {
       const delivery = await ActiveDelivery.findOneAndUpdate(
-        { numero: data.numero },
-        data,
+        { numero: data.numero, local },
+        { ...data, local },
         { upsert: true, new: true }
       );
       io.emit('deliveries-cambiados');
@@ -410,13 +647,14 @@ async function startServer() {
 
   app.delete('/api/deliveries/:numero', async (req, res) => {
     const numero = parseInt(req.params.numero);
+    const local  = localDe(req.query.local);
     if (isNaN(numero)) return res.status(400).json({ ok: false, message: 'Número inválido' });
 
-    await ActiveDelivery.deleteOne({ numero });
+    await ActiveDelivery.deleteOne({ numero, local });
 
     // Cerrar KitchenOrders huérfanos del delivery
     await KitchenOrder.updateMany(
-      { tipo: 'delivery', referencia: String(numero), listo: false },
+      { tipo: 'delivery', referencia: String(numero), local, listo: false },
       { $set: { listo: true } }
     );
 
@@ -428,16 +666,18 @@ async function startServer() {
   // ── Retiros (pedidos para retirar en local) ────────────────
   // Usan grid fijo de 7 slots (igual que delivery) — seedeados al inicio
   app.get('/api/retiros', async (req, res) => {
-    const retiros = await ActiveRetiro.find().sort({ numero: 1 }).lean();
+    const local = localDe(req.query.local);
+    const retiros = await ActiveRetiro.find({ local }).sort({ numero: 1 }).lean();
     res.json(retiros);
   });
 
   app.post('/api/retiros', async (req, res) => {
     const data = req.body;
+    const local = localDe(data.local);
     try {
       const retiro = await ActiveRetiro.findOneAndUpdate(
-        { numero: data.numero },
-        data,
+        { numero: data.numero, local },
+        { ...data, local },
         { upsert: true, new: true }
       );
       io.emit('retiros-cambiados');
@@ -449,11 +689,12 @@ async function startServer() {
 
   app.delete('/api/retiros/:numero', async (req, res) => {
     const numero = parseInt(req.params.numero);
+    const local  = localDe(req.query.local);
     if (isNaN(numero)) return res.status(400).json({ ok: false, message: 'Número inválido' });
 
     // Vaciar retiro y resetear (NO eliminar — el slot queda libre)
     await ActiveRetiro.findOneAndUpdate(
-      { numero },
+      { numero, local },
       {
         $set: {
           filas: [],
@@ -468,13 +709,33 @@ async function startServer() {
 
     // Cerrar KitchenOrders huérfanas del retiro
     await KitchenOrder.updateMany(
-      { tipo: 'retiro', referencia: String(numero), listo: false },
+      { tipo: 'retiro', referencia: String(numero), local, listo: false },
       { $set: { listo: true } }
     );
 
     io.emit('retiros-cambiados');
     io.emit('cocina-actualizada');
     res.json({ ok: true });
+  });
+
+  // ── Ventas (mostrador) ─────────────────────────────────────
+  // Siguiente "Pedido N" del día para un local. El contador vive en Mongo
+  // y se incrementa con $inc (atómico), así dos dispositivos vendiendo a la
+  // vez nunca reciben el mismo número — antes cada navegador contaba por su
+  // cuenta en localStorage y se repetían.
+  app.post('/api/ventas/siguiente-numero', async (req, res) => {
+    try {
+      const local = localDe(req.body.local);
+      const doc = await VentaContador.findOneAndUpdate(
+        { local, fecha: fechaHoy() },
+        { $inc: { ultimo: 1 } },
+        { new: true, upsert: true, setDefaultsOnInsert: true },
+      );
+      res.json({ ok: true, numero: doc.ultimo });
+    } catch (err: any) {
+      console.error('Error en ventas/siguiente-numero:', err);
+      res.status(500).json({ ok: false, error: err.message });
+    }
   });
 
   // Kitchen Orders
@@ -489,8 +750,9 @@ async function startServer() {
   app.post('/api/cocina/recibir', async (req, res) => {
     const { tipo, referencia, items, comentarios } = req.body;
     try {
-      const tipoSafe = ['mesa', 'delivery', 'retiro'].includes(tipo) ? tipo : 'mesa';
+      const tipoSafe = ['mesa', 'delivery', 'retiro', 'venta'].includes(tipo) ? tipo : 'mesa';
       const refSafe  = String(referencia);
+      const local    = localDe(req.body.local);
 
       // Items normalizados con estado 'pendiente'
       const itemsNuevos = (items || []).map((it: any) => ({
@@ -503,8 +765,9 @@ async function startServer() {
         entregado:   false,
       }));
 
-      // Buscar pedido activo
-      const existente = await KitchenOrder.findOne({ tipo: tipoSafe, referencia: refSafe, listo: false });
+      // Buscar pedido activo (scoped por local: "Mesa 5" de un local no debe
+      // mezclarse con "Mesa 5" del otro si coincide el número)
+      const existente = await KitchenOrder.findOne({ tipo: tipoSafe, referencia: refSafe, local, listo: false });
 
       if (existente) {
         // Mergear: si itemId coincide → reemplazar, si no → agregar
@@ -537,8 +800,10 @@ async function startServer() {
         }
         await existente.save();
 
-        // Imprimir SOLO los items nuevos (lo que recién llegó)
-        io.emit('imprimir-ticket-cocina', { tipo: tipoSafe, referencia: refSafe, items: itemsNuevos });
+        // Actualiza el tablero de Cocina en todos los dispositivos. La
+        // impresión del ticket ya la hizo (o no) el dispositivo que originó
+        // el pedido, con su propia impresora local — no se reemite acá para
+        // que otros dispositivos no intenten imprimir una copia ajena.
         io.emit('cocina-actualizada');
         res.json({ ok: true, pedidoId: existente._id.toString() });
       } else {
@@ -546,11 +811,11 @@ async function startServer() {
         const order = await KitchenOrder.create({
           tipo: tipoSafe,
           referencia: refSafe,
+          local,
           items: itemsNuevos,
           comentarios,
         });
 
-        io.emit('imprimir-ticket-cocina', { tipo: tipoSafe, referencia: refSafe, items: itemsNuevos });
         io.emit('cocina-actualizada');
         res.json({ ok: true, pedidoId: order._id.toString() });
       }
@@ -640,23 +905,28 @@ async function startServer() {
 
         await pedido.save();
 
-        // Sincronizar con la fila de la mesa/delivery/retiro
+        // Sincronizar con la fila de la mesa/delivery/retiro — 'venta' no tiene
+        // documento activo asociado (se cobra y cierra al toque), así que no
+        // hay nada que sincronizar; Model queda null y se saltea todo el bloque
+        // (antes esto caía por default a ActiveRetiro, pudiendo pisar un
+        // retiro real si la referencia coincidía numéricamente).
         const refNum = parseInt(pedido.referencia);
         if (!isNaN(refNum) && itemId) {
-          const Model: any = pedido.tipo === 'mesa'    ? ActiveTable
-                          : pedido.tipo === 'delivery' ? ActiveDelivery
-                          : ActiveRetiro;
-          const doc = await Model.findOne({ numero: refNum });
+          const Model: any = pedido.tipo === 'mesa'     ? ActiveTable
+                          : pedido.tipo === 'delivery'  ? ActiveDelivery
+                          : pedido.tipo === 'retiro'    ? ActiveRetiro
+                          : null;
+          const doc = Model ? await Model.findOne({ numero: refNum }) : null;
           if (doc && Array.isArray(doc.filas)) {
             doc.filas = doc.filas.map((f: any) =>
               f.id === itemId ? { ...f, estado: 'Listo' } : f
             );
             doc.markModified('filas');
             await doc.save();
+            io.emit(pedido.tipo === 'mesa' ? 'mesas-cambiadas'
+                  : pedido.tipo === 'delivery' ? 'deliveries-cambiados'
+                  : 'retiros-cambiados');
           }
-          io.emit(pedido.tipo === 'mesa' ? 'mesas-cambiadas'
-                : pedido.tipo === 'delivery' ? 'deliveries-cambiados'
-                : 'retiros-cambiados');
         }
       }
 
@@ -705,6 +975,7 @@ async function startServer() {
         const metodo = metodoPago || 'Sin definir';
         if      (metodo === 'Efectivo')      cierre.totalEfectivo      = (cierre.totalEfectivo      || 0) + totalNum;
         else if (metodo === 'Tarjeta' || metodo === 'Tarjeta Débito' || metodo === 'Tarjeta Crédito') cierre.totalTarjeta = (cierre.totalTarjeta || 0) + totalNum;
+        else if (metodo === 'Tarjeta Socio') cierre.totalTarjetaSocio  = (cierre.totalTarjetaSocio  || 0) + totalNum;
         else if (metodo === 'Transferencia') cierre.totalTransferencia = (cierre.totalTransferencia || 0) + totalNum;
         else if (metodo === 'QR')            cierre.totalQR            = (cierre.totalQR            || 0) + totalNum;
         else                                 cierre.totalSinDefinir    = (cierre.totalSinDefinir    || 0) + totalNum;
@@ -781,6 +1052,7 @@ async function startServer() {
           const metodo = metodoPago || 'Sin definir';
           if      (metodo === 'Efectivo')                                                         (cierre as any).totalEfectivo      = ((cierre as any).totalEfectivo      || 0) + cajaNum;
           else if (metodo === 'Tarjeta' || metodo === 'Tarjeta Débito' || metodo === 'Tarjeta Crédito') (cierre as any).totalTarjeta = ((cierre as any).totalTarjeta || 0) + cajaNum;
+          else if (metodo === 'Tarjeta Socio')                                                    (cierre as any).totalTarjetaSocio  = ((cierre as any).totalTarjetaSocio  || 0) + cajaNum;
           else if (metodo === 'Transferencia')                                                    (cierre as any).totalTransferencia = ((cierre as any).totalTransferencia || 0) + cajaNum;
           else if (metodo === 'QR')                                                               (cierre as any).totalQR            = ((cierre as any).totalQR            || 0) + cajaNum;
           else                                                                                    (cierre as any).totalSinDefinir    = ((cierre as any).totalSinDefinir    || 0) + cajaNum;
@@ -796,19 +1068,30 @@ async function startServer() {
   // Cash Register
   app.get('/api/cierres/historial', async (req, res) => {
     try {
-      const cierres = await CashRegister.find({ cerrado: true }).sort({ createdAt: -1 }).lean();
+      const local = localDe(req.query.local);
+      const cierres = await CashRegister.find({ cerrado: true, local }).sort({ createdAt: -1 }).lean();
       res.json(cierres);
     } catch (err) {
       res.status(500).json([]);
     }
   });
 
+  app.get('/api/cierres/estado', async (req, res) => {
+    try {
+      const caja = await CashRegister.findOne(filtroCajaAbierta(localDe(req.query.local))).lean();
+      res.json({ abierta: Boolean(caja) });
+    } catch {
+      res.status(500).json({ abierta: false });
+    }
+  });
+
   app.get('/api/cierres/actual', async (req, res) => {
     try {
-      // Buscar la caja abierta más reciente, sin importar fecha.
+      const local = localDe(req.query.local);
+      // Buscar la caja abierta más reciente de este local, sin importar fecha.
       // Esto permite que la caja siga abierta después de medianoche
       // hasta que se presione "Cerrar caja" explícitamente.
-      const cierre = await CashRegister.findOne({ cerrado: false })
+      const cierre = await CashRegister.findOne({ cerrado: false, local })
         .sort({ createdAt: -1 }).lean();
       res.json(cierre || null);
     } catch (err) {
@@ -818,6 +1101,7 @@ async function startServer() {
 
   app.post('/api/cierres/inicial', async (req, res) => {
     try {
+      const local = localDe(req.body.local);
       // Aceptar tanto cajaInicial como monto (compatibilidad)
       const montoRaw = req.body.cajaInicial ?? req.body.monto;
       const monto    = Number(montoRaw);
@@ -830,17 +1114,18 @@ async function startServer() {
         return res.status(400).json({ success: false, message: 'Fecha inválida' });
       }
 
-      // Cerrar cualquier caja abierta previa (evita acumular cajas fantasma)
-      let cierre = await CashRegister.findOne({ fecha, cerrado: false }).sort({ createdAt: -1 });
+      // Cerrar cualquier caja abierta previa DE ESTE LOCAL (evita acumular
+      // cajas fantasma) — no toca la caja del otro local si está abierta.
+      let cierre = await CashRegister.findOne({ fecha, local, cerrado: false }).sort({ createdAt: -1 });
       await CashRegister.updateMany(
-        { cerrado: false, ...(cierre ? { _id: { $ne: cierre._id } } : {}) },
+        { local, cerrado: false, ...(cierre ? { _id: { $ne: cierre._id } } : {}) },
         { $set: { cerrado: true } }
       );
       if (cierre) {
         cierre.cajaInicial = monto;
         await cierre.save();
       } else {
-        cierre = await CashRegister.create({ fecha, cajaInicial: monto, cerrado: false });
+        cierre = await CashRegister.create({ fecha, local, cajaInicial: monto, cerrado: false });
       }
       io.emit('caja-actualizada');
       res.json({ success: true, cierre });
@@ -852,18 +1137,21 @@ async function startServer() {
 
   app.post('/api/cierres/mesa', async (req, res) => {
     const { mesa } = req.body;
+    const local = localDe(req.body.local);
     try {
-      // Usar caja abierta más reciente (puede ser del día anterior si no se cerró)
-      const cierre = await CashRegister.findOne({ cerrado: false }).sort({ createdAt: -1 });
+      // Usar caja abierta más reciente de este local (puede ser del día
+      // anterior si no se cerró)
+      const cierre = await CashRegister.findOne(filtroCajaAbierta(local)).sort({ createdAt: -1 });
       if (!cierre) return res.status(404).json({ success: false, message: 'Caja no abierta' });
 
       cierre.mesas.push(mesa);
-      
+
       // Update totals based on payments
       mesa.pagos.forEach((p: any) => {
         const monto = Number(p.monto);
         if (p.metodo === 'Efectivo') cierre.totalEfectivo += monto;
         else if (p.metodo === 'Tarjeta' || p.metodo === 'Tarjeta Débito' || p.metodo === 'Tarjeta Crédito') cierre.totalTarjeta += monto;
+        else if (p.metodo === 'Tarjeta Socio') cierre.totalTarjetaSocio += monto;
         else if (p.metodo === 'Transferencia') cierre.totalTransferencia += monto;
         else if (p.metodo === 'QR') cierre.totalQR += monto;
         else cierre.totalSinDefinir += monto;
@@ -879,10 +1167,42 @@ async function startServer() {
     }
   });
 
+  // Cierre de venta de mostrador (Sgt. Pepper's) — se cobra y cierra al
+  // toque, no hay documento activo previo como en mesas/delivery/retiro.
+  app.post('/api/cierres/venta', async (req, res) => {
+    const { venta } = req.body;
+    const local = localDe(req.body.local);
+    try {
+      const cierre = await CashRegister.findOne(filtroCajaAbierta(local)).sort({ createdAt: -1 });
+      if (!cierre) return res.status(404).json({ success: false, message: 'Caja no abierta' });
+
+      cierre.ventas.push(venta);
+
+      (venta.pagos || []).forEach((p: any) => {
+        const monto = Number(p.monto);
+        if (p.metodo === 'Efectivo') cierre.totalEfectivo += monto;
+        else if (p.metodo === 'Tarjeta' || p.metodo === 'Tarjeta Débito' || p.metodo === 'Tarjeta Crédito') cierre.totalTarjeta += monto;
+        else if (p.metodo === 'Tarjeta Socio') cierre.totalTarjetaSocio += monto;
+        else if (p.metodo === 'Transferencia') cierre.totalTransferencia += monto;
+        else if (p.metodo === 'QR') cierre.totalQR += monto;
+        else cierre.totalSinDefinir += monto;
+
+        cierre.totalGeneral += monto;
+      });
+
+      await cierre.save();
+      io.emit('caja-actualizada');
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false });
+    }
+  });
+
   app.post('/api/cierres/delivery', async (req, res) => {
     const { delivery, total, pagos } = req.body;
+    const local = localDe(req.body.local);
     try {
-      const cierre = await CashRegister.findOne({ cerrado: false }).sort({ createdAt: -1 });
+      const cierre = await CashRegister.findOne(filtroCajaAbierta(local)).sort({ createdAt: -1 });
       if (!cierre) return res.status(404).json({ success: false, message: 'Caja no abierta' });
 
       cierre.gananciaDelivery += Number(total);
@@ -903,6 +1223,7 @@ async function startServer() {
         const monto = Number(p.monto);
         if (p.metodo === 'Efectivo') cierre.totalEfectivo += monto;
         else if (p.metodo === 'Tarjeta' || p.metodo === 'Tarjeta Débito' || p.metodo === 'Tarjeta Crédito') cierre.totalTarjeta += monto;
+        else if (p.metodo === 'Tarjeta Socio') cierre.totalTarjetaSocio += monto;
         else if (p.metodo === 'Transferencia') cierre.totalTransferencia += monto;
         else if (p.metodo === 'QR') cierre.totalQR += monto;
         else cierre.totalSinDefinir += monto;
@@ -921,9 +1242,10 @@ async function startServer() {
 
   app.post('/api/cierres/retiro', async (req, res) => {
     const { monto, descripcion } = req.body;
+    const local = localDe(req.body.local);
     const hora  = new Date().toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' });
     try {
-      const caja = await CashRegister.findOne({ cerrado: false }).sort({ createdAt: -1 });
+      const caja = await CashRegister.findOne({ cerrado: false, local }).sort({ createdAt: -1 });
       if (!caja) return res.status(404).json({ success: false, error: 'No hay caja abierta' });
       caja.retiros = caja.retiros || [];
       caja.retiros.push({ monto: Number(monto), descripcion, hora } as any);
@@ -938,9 +1260,10 @@ async function startServer() {
 
   app.post('/api/cierres/ingreso', async (req, res) => {
     const { monto, descripcion } = req.body;
+    const local = localDe(req.body.local);
     const hora = new Date().toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' });
     try {
-      const caja = await CashRegister.findOne({ cerrado: false }).sort({ createdAt: -1 });
+      const caja = await CashRegister.findOne({ cerrado: false, local }).sort({ createdAt: -1 });
       if (!caja) return res.status(404).json({ success: false, error: 'No hay caja abierta' });
       caja.ingresos = caja.ingresos || [];
       caja.ingresos.push({ monto: Number(monto), descripcion, hora } as any);
@@ -956,8 +1279,9 @@ async function startServer() {
   // Cierre de pedido a retirar — separado de delivery
   app.post('/api/cierres/retiro-pedido', async (req, res) => {
     const { retiro, total, pagos } = req.body;
+    const local = localDe(req.body.local);
     try {
-      const cierre = await CashRegister.findOne({ cerrado: false }).sort({ createdAt: -1 });
+      const cierre = await CashRegister.findOne(filtroCajaAbierta(local)).sort({ createdAt: -1 });
       if (!cierre) return res.status(404).json({ success: false, message: 'Caja no abierta' });
 
       // Suma a su propio bucket — separado de delivery para estadísticas
@@ -979,6 +1303,7 @@ async function startServer() {
         const monto = Number(p.monto);
         if (p.metodo === 'Efectivo') cierre.totalEfectivo += monto;
         else if (p.metodo === 'Tarjeta' || p.metodo === 'Tarjeta Débito' || p.metodo === 'Tarjeta Crédito') cierre.totalTarjeta += monto;
+        else if (p.metodo === 'Tarjeta Socio') cierre.totalTarjetaSocio += monto;
         else if (p.metodo === 'Transferencia') cierre.totalTransferencia += monto;
         else if (p.metodo === 'QR') cierre.totalQR += monto;
         else cierre.totalSinDefinir += monto;
@@ -996,8 +1321,9 @@ async function startServer() {
 
   app.post('/api/cierres/cerrar', async (req, res) => {
     try {
+      const local = localDe(req.body.local);
       await CashRegister.findOneAndUpdate(
-        { cerrado: false },
+        { cerrado: false, local },
         { cerrado: true },
         { sort: { createdAt: -1 } }
       );
@@ -1011,7 +1337,9 @@ async function startServer() {
   // GET /api/cierres/todos — todos los cierres para stock/estadísticas
   app.get('/api/cierres/todos', async (req, res) => {
     try {
-      const cierres = await CashRegister.find({}).lean();
+      const filtro: any = {};
+      if (req.query.local) filtro.local = localDe(req.query.local);
+      const cierres = await CashRegister.find(filtro).lean();
       res.json({ ok: true, cierres });
     } catch (err) { res.status(500).json({ ok: false, cierres: [] }); }
   });
@@ -1027,6 +1355,7 @@ async function startServer() {
   app.post('/api/insumos', async (req, res) => {
     try {
       const insumo = await Insumo.create(req.body);
+      io.emit('insumos-cambiados');
       res.json({ ok: true, data: insumo });
     } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }
   });
@@ -1034,6 +1363,7 @@ async function startServer() {
   app.put('/api/insumos/:id', async (req, res) => {
     try {
       await Insumo.findByIdAndUpdate(req.params.id, req.body);
+      io.emit('insumos-cambiados');
       res.json({ ok: true });
     } catch (err) { res.status(500).json({ ok: false }); }
   });
@@ -1041,6 +1371,7 @@ async function startServer() {
   app.delete('/api/insumos/:id', async (req, res) => {
     try {
       await Insumo.findByIdAndDelete(req.params.id);
+      io.emit('insumos-cambiados');
       res.json({ ok: true });
     } catch (err) { res.status(500).json({ ok: false }); }
   });
@@ -1164,6 +1495,10 @@ async function startServer() {
   // POST /api/tickets — crea snapshot inmutable al cerrar mesa/delivery
   app.post('/api/tickets', async (req, res) => {
     try {
+      if (CANALES_CON_COBRO.includes(req.body?.canal)) {
+        const caja = await CashRegister.findOne(filtroCajaAbierta(localDe(req.body?.local))).lean();
+        if (!caja) return res.status(409).json({ ok: false, code: 'CAJA_CERRADA', message: 'La caja no está abierta' });
+      }
       const ticket = await Ticket.create(req.body);
       io.emit('ticket-creado');
       res.json({ ok: true, _id: (ticket as any)._id.toString() });
@@ -1176,9 +1511,10 @@ async function startServer() {
   // GET /api/tickets — para estadísticas (reemplaza lectura de cierres)
   app.get('/api/tickets', async (req, res) => {
     try {
-      const { desde, hasta, canal } = req.query;
+      const { desde, hasta, canal, local } = req.query;
       const filtro: any = {};
       if (canal) filtro.canal = canal;
+      if (local) filtro.local = local;
       if (desde || hasta) {
         filtro.cerradaEn = {};
         if (desde) filtro.cerradaEn.$gte = new Date(String(desde));
@@ -1209,6 +1545,7 @@ async function startServer() {
             nombre: { $trim: { input: { $ifNull: ['$cliente.nombre', ''] } } },
             telefono: { $trim: { input: { $ifNull: ['$cliente.telefono', ''] } } },
             ruc: { $trim: { input: { $ifNull: ['$cliente.ruc', ''] } } },
+            direccion: { $trim: { input: { $ifNull: ['$cliente.direccion', ''] } } },
             totalCobrado: { $ifNull: ['$totalCobrado', 0] },
             cerradaEn: 1,
           },
@@ -1236,6 +1573,7 @@ async function startServer() {
             nombre: { $last: '$nombre' },
             telefono: { $last: '$telefono' },
             ruc: { $last: '$ruc' },
+            direccion: { $last: '$direccion' },
             visitas: { $sum: 1 },
             totalGastado: { $sum: '$totalCobrado' },
             ultimaVisita: { $max: '$cerradaEn' },
@@ -1360,14 +1698,28 @@ async function startServer() {
       // 1. Traer todos los insumos activos
       const insumos = await Insumo.find({ activo: { $ne: false } }).lean() as any[];
 
-      // 2. Para cada insumo, buscar su historial de compras
+      // 2. Una sola consulta con TODAS las compras de TODOS los insumos (en
+      //    vez de un find() por insumo dentro de un for — con 72 insumos
+      //    eso eran 72 round-trips secuenciales a Mongo), agrupadas en
+      //    memoria para sacar primera/última compra de cada uno.
+      const insumoIds = insumos.map((ins: any) => ins._id);
+      const todasLasCompras = await StockCompra
+        .find({ insumoId: { $in: insumoIds } })
+        .sort({ createdAt: 1 })
+        .lean() as any[];
+
+      const comprasPorInsumo = new Map<string, any[]>();
+      for (const c of todasLasCompras) {
+        const key = c.insumoId.toString();
+        if (!comprasPorInsumo.has(key)) comprasPorInsumo.set(key, []);
+        comprasPorInsumo.get(key)!.push(c);
+      }
+
+      // 3. Para cada insumo con al menos 2 compras, comparar primera vs última
       const resultados: any[] = [];
 
       for (const ins of insumos) {
-        const compras = await StockCompra
-          .find({ insumoId: ins._id })
-          .sort({ createdAt: 1 })
-          .lean() as any[];
+        const compras = comprasPorInsumo.get(ins._id.toString()) || [];
 
         if (compras.length < 2) continue; // necesitamos al menos 2 compras para comparar
 
@@ -1383,7 +1735,8 @@ async function startServer() {
 
         if (variacionPct <= 0) continue; // solo subidas
 
-        // 3. Cruzar con productos que usan este insumo
+        // 4. Cruzar con productos que usan este insumo (solo para los que
+        //    pasaron los filtros de arriba — típicamente pocos)
         const productosAfectados = await Product.find({
           'insumos.insumoId': ins._id,
           activo: { $ne: false },
@@ -1400,7 +1753,7 @@ async function startServer() {
         });
       }
 
-      // 4. Ordenar por mayor variación y tomar los 3 peores
+      // 5. Ordenar por mayor variación y tomar los 3 peores
       resultados.sort((a, b) => b.variacionPct - a.variacionPct);
 
       res.json({ ok: true, insumos: resultados.slice(0, 3) });
@@ -1424,23 +1777,28 @@ async function startServer() {
       const inicio = new Date(anio, mesNum - 1, 1);
       const fin    = new Date(anio, mesNum, 1); // primer día del mes siguiente
 
-      // 1. Ganancia real desde Tickets del mes
-      const agregacion = await Ticket.aggregate([
-        { $match: { cerradaEn: { $gte: inicio, $lt: fin } } },
-        { $group: {
-          _id: null,
-          gananciaReal: { $sum: '$gananciaTotal' },
-          facturacion:  { $sum: '$totalCobrado' },
-          tickets:      { $sum: 1 },
-        }},
+      // 1. Ganancia real desde Tickets del mes, y 2. Gastos fijos reales del
+      // mes (tipo 'fijo' del módulo CostoReal) — son independientes entre
+      // sí, así que se piden en paralelo en vez de uno atrás del otro.
+      const matchEquilibrio: any = { cerradaEn: { $gte: inicio, $lt: fin } };
+      if (req.query.local) matchEquilibrio.local = localDe(req.query.local);
+      const [agregacion, gastosFijos] = await Promise.all([
+        Ticket.aggregate([
+          { $match: matchEquilibrio },
+          { $group: {
+            _id: null,
+            gananciaReal: { $sum: '$gananciaTotal' },
+            facturacion:  { $sum: '$totalCobrado' },
+            tickets:      { $sum: 1 },
+          }},
+        ]),
+        CostoReal.find({ tipo: 'fijo', mes: mesStr }).lean() as Promise<any[]>,
       ]);
 
       const gananciaReal = agregacion[0]?.gananciaReal || 0;
       const facturacion  = agregacion[0]?.facturacion  || 0;
       const tickets      = agregacion[0]?.tickets      || 0;
 
-      // 2. Gastos fijos reales del mes (tipo 'fijo' del módulo CostoReal)
-      const gastosFijos = await CostoReal.find({ tipo: 'fijo', mes: mesStr }).lean() as any[];
       const totalGastosFijos = gastosFijos.reduce((a: number, g: any) => a + (g.monto || 0), 0);
 
       // 3. Calcular diferencia
@@ -1483,10 +1841,12 @@ async function startServer() {
 
       const inicio = new Date(anio, mesNum - 1, 1);
       const fin    = new Date(anio, mesNum, 1);
+      const matchFecha: any = { cerradaEn: { $gte: inicio, $lt: fin } };
+      if (req.query.local) matchFecha.local = localDe(req.query.local);
 
       // Agregar por producto desde líneas de tickets
       const agregacion = await Ticket.aggregate([
-        { $match: { cerradaEn: { $gte: inicio, $lt: fin } } },
+        { $match: matchFecha },
         { $unwind: '$lineas' },
         { $group: {
           _id:               '$lineas.producto',
@@ -1560,21 +1920,118 @@ async function startServer() {
     }
   });
 
+  // GET /api/stats/venta-cruzada?desde=&hasta=
+  // Productos "originarios" de un local que terminaron vendidos por el otro
+  // (posible porque el catálogo y el stock son compartidos). Sin filtro de
+  // local — siempre reporta ambas direcciones a la vez.
+  app.get('/api/stats/venta-cruzada', async (req, res) => {
+    try {
+      const { desde, hasta } = req.query;
+      const matchFecha: any = {};
+      if (desde || hasta) {
+        matchFecha.cerradaEn = {};
+        if (desde) matchFecha.cerradaEn.$gte = new Date(String(desde));
+        if (hasta) matchFecha.cerradaEn.$lte = new Date(String(hasta));
+      }
+
+      const DIACRITICOS = new RegExp('[\\u0300-\\u036f]', 'g');
+      const norm = (s: any) => String(s || '').toLowerCase().normalize('NFD').replace(DIACRITICOS, '').trim();
+
+      // Mapa nombre-normalizado → localOrigen (TicketLinea.producto es un
+      // string, no hay productoId para hacer un $lookup limpio) y la
+      // agregación de ventas por producto/local — son independientes entre
+      // sí, se piden en paralelo en vez de uno atrás del otro.
+      const [productos, grupos] = await Promise.all([
+        Product.find({}, 'nombre localOrigen').lean() as Promise<any[]>,
+        Ticket.aggregate([
+          { $match: matchFecha },
+          { $unwind: '$lineas' },
+          { $group: {
+            _id: { local: '$local', producto: '$lineas.producto' },
+            cantidad:     { $sum: '$lineas.cantidad' },
+            facturacion:  { $sum: '$lineas.totalLinea' },
+          }},
+        ]),
+      ]);
+
+      const origenPorNombre = new Map<string, string>();
+      productos.forEach((p: any) => origenPorNombre.set(norm(p.nombre), p.localOrigen || 'creppy'));
+
+      const cruces = grupos
+        .map((g: any) => {
+          const localOrigen = origenPorNombre.get(norm(g._id.producto));
+          if (!localOrigen || localOrigen === g._id.local) return null;
+          return {
+            localVendedor: g._id.local,
+            localOrigen,
+            producto:      g._id.producto,
+            cantidad:      g.cantidad,
+            facturacion:   Math.round(g.facturacion),
+          };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => b.cantidad - a.cantidad);
+
+      res.json({ ok: true, cruces });
+    } catch (err: any) {
+      console.error('❌ GET /api/stats/venta-cruzada:', err);
+      res.status(500).json({ ok: false, cruces: [] });
+    }
+  });
+
+  // ─── Puesto de impresión ─────────────────────────────────
+  // La PC con Electron es el servidor y el único puesto de impresión. Las
+  // comandas de los mozos (sin impresora propia) se imprimen SOLO ahí —
+  // nunca en todos los dispositivos, que era lo que hacía el relay viejo
+  // (ver nota más abajo).
+  // - Instalado: Electron arranca este server con fork(), así que se le
+  //   pasa la comanda directo por IPC (no depende de ninguna sesión).
+  // - Desarrollo (server y Electron por separado): la ventana de Electron
+  //   se registra por socket y se le reenvía por ahí.
+  let puestoImpresionId: string | null = null;
+
+  app.post('/api/imprimir-remoto', (req, res) => {
+    const html = typeof req.body?.html === 'string' ? req.body.html : '';
+    if (!html) return res.status(400).json({ ok: false, motivo: 'sin-html' });
+    if (typeof process.send === 'function' && process.connected) {
+      process.send({ tipo: 'imprimir-comanda', html });
+      return res.json({ ok: true });
+    }
+    const destino = puestoImpresionId ? io.sockets.sockets.get(puestoImpresionId) : undefined;
+    if (!destino?.connected) return res.json({ ok: false, motivo: 'sin-puesto' });
+    destino.emit('imprimir-remoto', { html });
+    res.json({ ok: true });
+  });
+
   // Socket.IO logic
   io.on('connection', (socket) => {
     console.log('🔌 Cliente conectado');
-    socket.on('disconnect', () => console.log('🔌 Cliente desconectado'));
 
-    // ── Relay de impresión de cuenta ──────────────────────────
-    // Un dispositivo remoto (celular/tablet) emite este evento cuando
-    // el mozo toca "Imprimir". El servidor lo reemite a todos los
-    // clientes conectados; la PC principal con Electron lo recibe
-    // y lo imprime silenciosamente. Los demás clientes lo ignoran
-    // porque no tienen electronAPI.
-    socket.on('solicitar-impresion-cuenta', (html: string) => {
-      console.log('🖨️  Solicitud de impresión recibida → relay a Electron');
-      io.emit('imprimir-ticket-cuenta', html);
+    socket.on('registrar-puesto-impresion', () => {
+      puestoImpresionId = socket.id;
+      console.log('🖨️  Puesto de impresión registrado');
     });
+
+    socket.on('baja-puesto-impresion', () => {
+      if (puestoImpresionId === socket.id) puestoImpresionId = null;
+    });
+
+    socket.on('disconnect', () => {
+      if (puestoImpresionId === socket.id) puestoImpresionId = null;
+      console.log('🔌 Cliente desconectado');
+    });
+
+    // Nota: hasta acá existía un relay de impresión de cuenta
+    // ('solicitar-impresion-cuenta' → 'imprimir-ticket-cuenta') pensado para
+    // un puesto de impresión compartido (una PC con Electron que imprimía
+    // una copia de cualquier cuenta cobrada en otro dispositivo). Se sacó:
+    // en un local con una impresora por dispositivo, ese relay hacía que un
+    // pedido cobrado en un celular terminara encolado en la impresora de
+    // Electron (Windows guarda en cola los trabajos de una impresora
+    // desconectada y los larga solo al reconectarla), imprimiendo ahí
+    // tickets ajenos sin que nadie lo pidiera. Cada dispositivo imprime
+    // ahora solo lo suyo, en su propia impresora — ver imprimirHTML en
+    // src/api.ts.
   });
 
   // Vite middleware for development
@@ -1593,6 +2050,16 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Errores que llegan a Express sin atrapar dentro de una ruta.
+  app.use((err: any, req: any, res: any, _next: any) => {
+    res.locals.errorRegistrado = true;
+    registrarLog(req, {
+      tipo: 'error', nivel: 'error', accion: 'ERROR_SERVIDOR', status: 500,
+      mensaje: String(err?.message || err), detalle: { stack: String(err?.stack || '').slice(0, 4000), body: recortar(sinPassword(req.body)) },
+    });
+    if (!res.headersSent) res.status(500).json({ ok: false, error: 'Error interno' });
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Server running on http://localhost:${PORT}`);

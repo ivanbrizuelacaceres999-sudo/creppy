@@ -15,15 +15,15 @@
     "electron": "electron .",
     "electron:dev": "node scripts/electron-dev.cjs",
     "build:server": "esbuild server.ts --bundle --platform=node --target=node20 --outfile=server.bundle.cjs --format=cjs --packages=external --external:vite",
-    "build:electron": "npm run build:server && npm run build && electron-builder",
-    "build:win": "npm run build:server && npm run build && electron-builder --win",
-    "build:win:portable": "npm run build:server && npm run build && electron-builder --win portable"
+    "build:electron": "pnpm run build:server && pnpm run build && electron-builder",
+    "build:win": "pnpm run build:server && pnpm run build && electron-builder --win",
+    "build:win:portable": "pnpm run build:server && pnpm run build && electron-builder --win portable"
   },
   "build": {
     "appId": "py.creppy.gestionrestaurante",
     "productName": "Creppy",
     "asar": false,
-    "icon": "public/logo.png",
+    "icon": "build/icon.png",
     "files": [
       "main.cjs",
       "preload.cjs",
@@ -59,23 +59,23 @@
           ]
         }
       ],
-      "icon": "public/logo.png"
+      "icon": "build/icon.ico"
     },
     "linux": {
       "target": "AppImage",
       "category": "Office",
-      "icon": "public/logo.png"
+      "icon": "build/icon.png"
     },
     "mac": {
       "target": "dmg",
       "category": "public.app-category.business",
-      "icon": "public/logo.png"
+      "icon": "build/icon.png"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "installerIcon": "public/logo.png",
-      "uninstallerIcon": "public/logo.png",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
     }

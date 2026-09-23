@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ShoppingBag, Plus, Pencil, Trash2, Search, X, Check, ChevronDown, ChevronUp, Package, Layers } from 'lucide-react';
-import { api } from '../api';
+import { ShoppingBag, Plus, Pencil, Trash2, Search, X, Check, ChevronDown, ChevronUp, Package, Layers, Store } from 'lucide-react';
+import { api, socket, invalidarCacheCatalogo } from '../api';
+import { Local, LOCAL_LABELS } from '../types';
 
 interface InsumoItem {
   insumoId: string;
@@ -24,6 +25,9 @@ interface Producto {
   _id: string;
   nombre: string;
   categoria: string;
+  // El catálogo es compartido — este campo es solo metadata de "qué local
+  // lo dio de alta", para estadísticas de venta cruzada entre locales.
+  localOrigen?: Local;
   precioVenta: number;
   tipo: 'simple' | 'combo';
   insumos: InsumoItem[];
@@ -53,24 +57,28 @@ const CATEGORIAS = [
 ];
 
 const formatGs = (n: number) => Math.round(n).toLocaleString('es-PY');
+// Ignora mayúsculas/minúsculas y acentos ("jamon" encuentra "Jamón").
+const normalizar = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().trim();
 const fmtInput = (raw: string) => {
   const digits = raw.replace(/\D/g, '');
   const valor  = digits === '' ? 0 : parseInt(digits, 10);
   return { display: digits === '' ? '' : valor.toLocaleString('es-PY'), valor };
 };
 
-export default function Productos() {
+export default function Productos({ localActivo = 'creppy' }: { localActivo?: Local }) {
   const [productos, setProductos]         = useState<Producto[]>([]);
   const [insumosDB, setInsumosDB]         = useState<InsumoDB[]>([]);
   const [busqueda, setBusqueda]           = useState('');
   const [busquedaFiltro, setBusquedaFiltro] = useState('');
   const [catFiltro, setCatFiltro]         = useState('');
+  const [localFiltro, setLocalFiltro]     = useState<'' | Local>('');
   const [showForm, setShowForm]           = useState(false);
   const [editingId, setEditingId]         = useState<string | null>(null);
 
   // Form fields
   const [nombre, setNombre]               = useState('');
   const [categoria, setCategoria]         = useState('');
+  const [localOrigen, setLocalOrigen]     = useState<Local>('creppy');
   const [tipo, setTipo]                   = useState<'simple' | 'combo'>('simple');
   const [precioDisplay, setPrecioDisplay] = useState('');
   const [precioValor, setPrecioValor]     = useState(0);
@@ -99,6 +107,17 @@ export default function Productos() {
   const [usingDefaults, setUsingDefaults] = useState(true);
 
   useEffect(() => { cargar(); }, []);
+
+  // Si otro dispositivo edita el catálogo, se refleja acá sin recargar.
+  useEffect(() => {
+    const handler = () => { invalidarCacheCatalogo(); cargar(); };
+    socket.on('productos-cambiados', handler);
+    socket.on('insumos-cambiados', handler);
+    return () => {
+      socket.off('productos-cambiados', handler);
+      socket.off('insumos-cambiados', handler);
+    };
+  }, []);
 
   // Debounce búsqueda
   useEffect(() => {
@@ -149,6 +168,7 @@ export default function Productos() {
 
   const abrirCrear = () => {
     setNombre(''); setCategoria(''); setTipo('simple');
+    setLocalOrigen(localActivo);
     setPrecioDisplay(''); setPrecioValor(0);
     setInsumosProducto([]); setSubproductos([]);
     setSelInsumoId(''); setSelCantidad('');
@@ -159,6 +179,7 @@ export default function Productos() {
   const abrirEditar = (p: Producto) => {
     setNombre(p.nombre);
     setCategoria(p.categoria ?? '');
+    setLocalOrigen(p.localOrigen ?? 'creppy');
     setTipo(p.tipo ?? 'simple');
     setPrecioDisplay(formatGs(p.precioVenta));
     setPrecioValor(p.precioVenta);
@@ -241,6 +262,7 @@ export default function Productos() {
     const data = {
       nombre: nombre.trim(),
       categoria,
+      localOrigen,
       tipo,
       precioVenta: precioValor,
       // Insumos: solo aplican a tipo 'simple'
@@ -284,13 +306,15 @@ export default function Productos() {
     cargar();
   };
 
+  const busquedaNorm = normalizar(busquedaFiltro);
   const filtrados = useMemo(() =>
     productos.filter(p => {
-      const matchN = p.nombre.toLowerCase().includes(busquedaFiltro.toLowerCase());
+      const matchN = normalizar(p.nombre).includes(busquedaNorm);
       const matchC = !catFiltro || p.categoria === catFiltro;
-      return matchN && matchC;
+      const matchL = !localFiltro || (p.localOrigen ?? 'creppy') === localFiltro;
+      return matchN && matchC && matchL;
     }),
-    [productos, busquedaFiltro, catFiltro]
+    [productos, busquedaNorm, catFiltro, localFiltro]
   );
 
   const cats = Array.from(new Set(productos.map(p => p.categoria).filter(Boolean)));
@@ -335,6 +359,12 @@ export default function Productos() {
           className="border-2 border-gray-100 rounded-2xl px-4 py-3 font-bold focus:ring-2 focus:ring-lila outline-none bg-white text-gray-700 min-w-[180px]">
           <option value="">Todas las categorías</option>
           {cats.map(c => <option key={c} value={c}>{c}</option>)}
+        </select>
+        <select value={localFiltro} onChange={e => setLocalFiltro(e.target.value as '' | Local)}
+          className="border-2 border-gray-100 rounded-2xl px-4 py-3 font-bold focus:ring-2 focus:ring-lila outline-none bg-white text-gray-700 min-w-[160px]">
+          <option value="">Todos los locales</option>
+          <option value="creppy">{LOCAL_LABELS.creppy}</option>
+          <option value="senor-mostaza">{LOCAL_LABELS['senor-mostaza']}</option>
         </select>
       </div>
 
@@ -387,6 +417,30 @@ export default function Productos() {
                   {tipo === 'simple'
                     ? 'Producto normal: puede contener insumos y/o sub-productos.'
                     : 'Combo: conjunto de otros productos, sin insumos propios.'}
+                </p>
+              </div>
+
+              {/* ── Selector de LOCAL DE ORIGEN ──────────────── */}
+              <div className="space-y-1">
+                <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Local de origen</label>
+                <div className="grid grid-cols-2 gap-2 p-1 bg-gray-100 rounded-2xl">
+                  {(['creppy', 'senor-mostaza'] as Local[]).map(l => (
+                    <button
+                      key={l}
+                      type="button"
+                      onClick={() => setLocalOrigen(l)}
+                      className={`py-2.5 rounded-xl font-black text-sm flex items-center justify-center gap-2 transition-all ${
+                        localOrigen === l
+                          ? 'bg-white text-lila-oscuro shadow-sm'
+                          : 'text-gray-500 hover:text-gray-700'
+                      }`}>
+                      <Store size={16} />
+                      {LOCAL_LABELS[l]}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-gray-400 font-medium pt-1">
+                  El menú y el stock son compartidos — esto es solo para saber de qué local es el producto en las estadísticas.
                 </p>
               </div>
 
@@ -618,9 +672,14 @@ export default function Productos() {
                           </span>
                         )}
                       </div>
-                      <span className="inline-block text-[10px] font-black bg-lila-suave text-lila px-2 py-0.5 rounded-full mt-1">
-                        {p.categoria || 'Sin categoría'}
-                      </span>
+                      <div className="flex items-center gap-1 flex-wrap mt-1">
+                        <span className="inline-block text-[10px] font-black bg-lila-suave text-lila px-2 py-0.5 rounded-full">
+                          {p.categoria || 'Sin categoría'}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-black bg-gray-100 text-gray-500 px-2 py-0.5 rounded-full">
+                          <Store size={9} /> {LOCAL_LABELS[p.localOrigen ?? 'creppy']}
+                        </span>
+                      </div>
                     </div>
                     <div className="flex gap-1 shrink-0">
                       <button onClick={() => abrirEditar(p)}

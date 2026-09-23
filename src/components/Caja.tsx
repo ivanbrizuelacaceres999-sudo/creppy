@@ -2,12 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Wallet, TrendingUp, ArrowDownCircle, ArrowUpCircle, History,
   DollarSign, CheckCircle, CreditCard, Smartphone, Receipt,
-  Calendar, Search, Loader2, FileDown, ChevronDown,
+  Calendar, Search, Loader2, FileDown, ChevronDown, IdCard,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { api, socket } from '../api';
-import { exportarCajaAExcel, exportarResumenPeriodo } from './exportarCaja';
-import * as XLSX from 'xlsx';
+import { Local, LOCAL_LABELS } from '../types';
+import { exportarPeriodoExcel } from './exportarCaja';
 
 // ─── Helpers de fecha ───────────────────────────────────────
 const isoHoy     = () => new Date().toISOString().split('T')[0];
@@ -80,7 +80,7 @@ function MontoInput({
 }
 
 // ────────────────────────────────────────────────────────────
-export default function Caja() {
+export default function Caja({ local = 'creppy' }: { local?: Local }) {
   const [viewingHistory, setViewingHistory]   = useState(false);
   const [selectedDate, setSelectedDate]       = useState(isoToLocal(isoHoy()));
 
@@ -120,23 +120,26 @@ export default function Caja() {
   const [showInsumoPanel, setShowInsumoPanel] = useState(false);
   const [showConfirmCerrar, setShowConfirmCerrar] = useState(false);
 
+  const fetchTickets = () =>
+    api.getTickets({ local }).then((res: any) => setTickets(res?.ok ? res.tickets : (Array.isArray(res) ? res : []))).catch(() => {});
+
   useEffect(() => {
     fetchCurrentCaja();
     fetchHistory();
     api.getInsumos().then(data => setInsumos(Array.isArray(data) ? data : [])).catch(() => {});
-    api.getTickets().then((res: any) => setTickets(res?.ok ? res.tickets : (Array.isArray(res) ? res : []))).catch(() => {});
+    fetchTickets();
     socket.on('caja-actualizada', () => { fetchCurrentCaja(); fetchHistory(); });
-    socket.on('ticket-creado', () => { api.getTickets().then((res: any) => setTickets(res?.ok ? res.tickets : (Array.isArray(res) ? res : []))).catch(() => {}); });
+    socket.on('ticket-creado', fetchTickets);
     return () => { socket.off('caja-actualizada'); socket.off('ticket-creado'); };
-  }, []);
+  }, [local]);
 
   const fetchCurrentCaja = async () => {
-    try { setCurrentCaja(await api.getCashRegister()); }
+    try { setCurrentCaja(await api.getCashRegister(local)); }
     catch (err) { console.error(err); }
   };
 
   const fetchHistory = async () => {
-    try { setHistory(await api.getCashRegisterHistory()); }
+    try { setHistory(await api.getCashRegisterHistory(local)); }
     catch (err) { console.error(err); }
   };
 
@@ -145,7 +148,7 @@ export default function Caja() {
     if (isNaN(monto) || monto < 0) return;
     setAbriendo(true);
     try {
-      const resp = await api.setInitialCash(monto, '');
+      const resp = await api.setInitialCash(monto, '', local);
       if (resp && resp.success === false) {
         alert('No se pudo abrir la caja: ' + (resp.message || 'Error desconocido'));
         return;
@@ -164,7 +167,7 @@ export default function Caja() {
     if (isNaN(monto) || monto <= 0 || !nuevoRetiro.motivo.trim()) return;
     const hora = new Date().toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' });
     try {
-      await api.addWithdrawal({ monto, descripcion: nuevoRetiro.motivo });
+      await api.addWithdrawal({ monto, descripcion: nuevoRetiro.motivo, local });
       setCurrentCaja((prev: any) => prev ? { ...prev, retiros: [...(prev.retiros || []), { monto, descripcion: nuevoRetiro.motivo, hora }] } : prev);
       await fetchCurrentCaja();
 
@@ -192,7 +195,7 @@ export default function Caja() {
     if (isNaN(monto) || monto <= 0 || !nuevoIngreso.descripcion.trim()) return;
     const hora = new Date().toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' });
     try {
-      await api.addIngreso({ monto, descripcion: nuevoIngreso.descripcion });
+      await api.addIngreso({ monto, descripcion: nuevoIngreso.descripcion, local });
       setCurrentCaja((prev: any) => prev ? { ...prev, ingresos: [...(prev.ingresos || []), { monto, descripcion: nuevoIngreso.descripcion, hora }] } : prev);
       await fetchCurrentCaja();
       setNuevoIngreso({ monto: '', descripcion: '' });
@@ -201,7 +204,7 @@ export default function Caja() {
 
   const handleCerrarCaja = async () => {
     try {
-      await api.closeCashRegister();
+      await api.closeCashRegister(local);
       setShowConfirmCerrar(false);
       setCurrentCaja(null);
       await fetchHistory();
@@ -287,7 +290,7 @@ export default function Caja() {
   };
 
   // ─── PANTALLA APERTURA ───────────────────────────────────
-  if (cajaNoAbierta) {
+  if (cajaNoAbierta && !viewingHistory) {
     const montoNum    = parseInt(montoInicial, 10);
     const showPreview = montoInicial !== '' && !isNaN(montoNum);
     const canOpen     = !abriendo && montoInicial.length > 0;
@@ -299,6 +302,13 @@ export default function Caja() {
           transition={{ type: 'spring', stiffness: 260, damping: 22 }}
           className="card w-full max-w-md p-8 shadow-2xl"
         >
+          <div className="flex items-center justify-between mb-4">
+            <button onClick={() => setViewingHistory(true)}
+              className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100 text-gray-500 hover:bg-gray-200 font-bold text-sm transition-colors">
+              <History size={16} /> Ver Historial
+            </button>
+          </div>
+
           <div className="flex flex-col items-center gap-2 mb-8">
             <div className="w-20 h-20 bg-lila-suave rounded-full flex items-center justify-center text-lila">
               <Wallet size={40} />
@@ -438,11 +448,13 @@ export default function Caja() {
     ...(displayData?.mesas || []).map((m: any) => ({ ...m, _tipo: m.numero === 'delivery' ? 'delivery' : 'mesa' })),
     ...(displayData?.deliveries || []).map((d: any) => ({ ...d, _tipo: 'delivery' })),
     ...(displayData?.retirosCerrados || []).map((r: any) => ({ ...r, _tipo: 'retiro' })),
+    ...(displayData?.ventas || []).map((v: any) => ({ ...v, _tipo: 'venta' })),
   ];
 
   const labelCerrada = (item: any) =>
     item._tipo === 'delivery' ? `🛵 Delivery${item.numero && item.numero !== 'delivery' ? ' ' + item.numero : ''}`
     : item._tipo === 'retiro' ? `🛍 A Retirar${item.numero ? ' ' + item.numero : ''}`
+    : item._tipo === 'venta'  ? `🛒 Venta Rápida${item.numero ? ' #' + item.numero : ''}`
     : `Mesa ${item.numero}`;
 
   const stats: any[] = [
@@ -451,6 +463,7 @@ export default function Caja() {
     { label: 'Ventas Tarjeta',  value: displayData?.totalTarjeta       || 0,                                      icon: CreditCard,      color: 'text-purple-500' },
     { label: 'Ventas Transf.',  value: displayData?.totalTransferencia || 0,                                      icon: Smartphone,      color: 'text-orange-500' },
     { label: 'Ventas QR',       value: displayData?.totalQR            || 0,                                      icon: Smartphone,      color: 'text-cyan-500'   },
+    { label: 'Ventas T. Socio', value: displayData?.totalTarjetaSocio  || 0,                                      icon: IdCard,          color: 'text-pink-500'   },
     { label: 'Delivery',        value: displayData?.gananciaDelivery   || 0,                                      icon: TrendingUp,      color: 'text-blue-600'   },
     { label: 'A Retirar',       value: displayData?.gananciaRetiro     || 0,                                      icon: TrendingUp,      color: 'text-yellow-600' },
     { label: 'Reservas',        value: displayData?.gananciaReserva    || 0,                                      icon: TrendingUp,      color: 'text-pink-500'   },
@@ -463,65 +476,12 @@ export default function Caja() {
     { label: '🛵 Delivery',       value: gananciaDeliveryHoy,                                                       icon: TrendingUp,      color: 'text-emerald-500', highlight: true },
   ];
 
-  const exportarTicketsXLSX = (ts: any[], nombrePeriodo: string) => {
-    if (ts.length === 0) { alert('No hay tickets para este período'); return; }
-    const resumen = ts.map((t: any, i: number) => ({
-      '#':                   i + 1,
-      'Fecha':               t.cerradaEn ? new Date(t.cerradaEn).toLocaleDateString('es-PY') : '—',
-      'Hora':                t.cerradaEn ? new Date(t.cerradaEn).toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' }) : '—',
-      'Canal':               t.canal === 'delivery' ? 'Delivery' : 'Mesa',
-      'Referencia':          t.referencia,
-      'Usuario':             t.usuario || '—',
-      'Facturación (Gs)':    formatGs(t.totalCobrado  || 0),
-      'Costo Total (Gs)':    formatGs(t.totalCosto    || 0),
-      'Ganancia Real (Gs)':  formatGs(t.gananciaTotal || 0),
-      'Descuento (Gs)':      formatGs(t.descuento     || 0),
-      'Método de Pago':      (t.pagos || []).map((p: any) => `${p.metodo} Gs${formatGs(p.monto)}`).join(' + ') || '—',
-    }));
-    const lineas: any[] = [];
-    ts.forEach((t: any) => {
-      (t.lineas || []).forEach((l: any) => {
-        lineas.push({
-          'Fecha':               t.cerradaEn ? new Date(t.cerradaEn).toLocaleDateString('es-PY') : '—',
-          'Canal':               t.canal === 'delivery' ? 'Delivery' : 'Mesa',
-          'Ref.':                t.referencia,
-          'Producto':            l.producto,
-          'Categoría':           l.categoria || '—',
-          'Cantidad':            l.cantidad,
-          'Precio Venta (Gs)':   formatGs(l.precioVentaUnitario || 0),
-          'Costo Unit. (Gs)':    formatGs(l.costoTotalUnitario  || 0),
-          'Ganancia Unit. (Gs)': formatGs(l.gananciaUnitaria    || 0),
-          'Total Línea (Gs)':    formatGs(l.totalLinea          || 0),
-          'Ganancia Línea (Gs)': formatGs(l.gananciaLinea       || 0),
-        });
-      });
-    });
-    const totalFact = sumarFacturacion(ts);
-    const totalGan  = sumarGanancia(ts);
-    const totalCost = ts.reduce((s: number, t: any) => s + (t.totalCosto || 0), 0);
-    const totales = [
-      { 'Concepto': 'Tickets totales',          'Valor': ts.length },
-      { 'Concepto': 'Facturación total (Gs)',    'Valor': formatGs(totalFact) },
-      { 'Concepto': 'Costo total (Gs)',          'Valor': formatGs(totalCost) },
-      { 'Concepto': 'Ganancia real total (Gs)',  'Valor': formatGs(totalGan)  },
-      { 'Concepto': 'Margen promedio (%)',       'Valor': totalFact > 0 ? `${(totalGan / totalFact * 100).toFixed(1)}%` : '0%' },
-      { 'Concepto': '',                          'Valor': '' },
-      { 'Concepto': 'Ganancia — Mesa (Gs)',      'Valor': formatGs(sumarGanancia(ts.filter((t: any) => t.canal === 'mesa'))) },
-      { 'Concepto': 'Ganancia — Delivery (Gs)',  'Valor': formatGs(sumarGanancia(ts.filter((t: any) => t.canal === 'delivery'))) },
-      { 'Concepto': 'Tickets — Mesa',            'Valor': ts.filter((t: any) => t.canal === 'mesa').length },
-      { 'Concepto': 'Tickets — Delivery',        'Valor': ts.filter((t: any) => t.canal === 'delivery').length },
-    ];
-    const wb  = XLSX.utils.book_new();
-    const ws1 = XLSX.utils.json_to_sheet(totales);
-    const ws2 = XLSX.utils.json_to_sheet(resumen);
-    const ws3 = XLSX.utils.json_to_sheet(lineas.length ? lineas : [{ 'Sin datos': '' }]);
-    ws1['!cols'] = [{wch:30},{wch:20}];
-    ws2['!cols'] = [{wch:4},{wch:12},{wch:8},{wch:10},{wch:10},{wch:14},{wch:18},{wch:18},{wch:20},{wch:14},{wch:35}];
-    ws3['!cols'] = [{wch:12},{wch:10},{wch:6},{wch:28},{wch:14},{wch:9},{wch:18},{wch:18},{wch:20},{wch:18},{wch:20}];
-    XLSX.utils.book_append_sheet(wb, ws1, 'Resumen');
-    XLSX.utils.book_append_sheet(wb, ws2, 'Tickets');
-    XLSX.utils.book_append_sheet(wb, ws3, 'Detalle Productos');
-    XLSX.writeFile(wb, `ganancia_real_${nombrePeriodo.replace(/[^a-zA-Z0-9]/g,'_')}.xlsx`);
+  const etiquetaSemana = (): string => {
+    const base = new Date(selectedISO + 'T00:00:00');
+    const lun  = new Date(base); lun.setDate(base.getDate() - ((base.getDay() + 6) % 7));
+    const dom  = new Date(lun);  dom.setDate(lun.getDate() + 6);
+    const f = (d: Date) => d.toLocaleDateString('es-PY', { day: '2-digit', month: '2-digit' });
+    return `${f(lun)} al ${f(dom)}`;
   };
 
   // ─── Datos para exportar por período ─────────────────────
@@ -589,9 +549,9 @@ export default function Caja() {
                               <span className="font-bold text-sm text-gray-900">{item.producto}</span>
                             </div>
                             {item.agregados?.length > 0 && (
-                              <p className="text-[11px] text-gray-400 font-medium mt-0.5 ml-1">
-                                + {item.agregados.join(', ')}
-                              </p>
+                              <div className="text-[11px] text-gray-400 font-medium mt-0.5 ml-1">
+                                {item.agregados.map((ag: string, agIdx: number) => <p key={agIdx}>+ {ag}</p>)}
+                              </div>
                             )}
                             {item.nota && (
                               <p className="text-[11px] text-orange-500 font-semibold mt-0.5 ml-1 italic">
@@ -641,6 +601,7 @@ export default function Caja() {
                           <div className="flex items-center gap-2">
                             {pago.metodo === 'Efectivo'      && <DollarSign size={15} className="text-green-600" />}
                             {(pago.metodo === 'Tarjeta' || pago.metodo === 'Tarjeta Débito' || pago.metodo === 'Tarjeta Crédito') && <CreditCard size={15} className="text-purple-600" />}
+                            {pago.metodo === 'Tarjeta Socio' && <IdCard    size={15} className="text-pink-600" />}
                             {pago.metodo === 'QR'            && <Smartphone size={15} className="text-cyan-600" />}
                             {pago.metodo === 'Transferencia' && <Smartphone size={15} className="text-orange-500" />}
                             {pago.metodo === 'Sin definir'   && <Wallet     size={15} className="text-gray-400" />}
@@ -713,110 +674,35 @@ export default function Caja() {
                   transition={{ duration: 0.12 }}
                   className="absolute right-0 top-full mt-2 bg-white border border-gray-100 rounded-2xl shadow-2xl z-30 overflow-hidden min-w-[210px]"
                 >
-                  {/* Opción: día */}
-                  <button
-                    onClick={() => {
-                      if (displayData) exportarCajaAExcel(displayData);
-                      setShowExportMenu(false);
-                    }}
-                    disabled={!displayData}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-lila-suave hover:text-lila transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
-                  >
-                    <span className="text-base">📅</span>
-                    <div>
-                      <p>Este día</p>
-                      <p className="text-[10px] text-gray-400 font-medium">{selectedDate}</p>
-                    </div>
-                  </button>
-
-                  <div className="border-t border-gray-50" />
-
-                  {/* Opción: semana */}
-                  <button
-                    onClick={() => {
-                      const datos = getDatosSemana();
-                      if (datos.length === 0) { alert('No hay datos para esta semana'); return; }
-                      exportarResumenPeriodo(datos, 'Semana');
-                      setShowExportMenu(false);
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-lila-suave hover:text-lila transition-colors text-left"
-                  >
-                    <span className="text-base">📆</span>
-                    <div>
-                      <p>Esta semana</p>
-                      <p className="text-[10px] text-gray-400 font-medium">
-                        {datosSemana.length} día{datosSemana.length !== 1 ? 's' : ''} con datos
-                      </p>
-                    </div>
-                  </button>
-
-                  <div className="border-t border-gray-50" />
-
-                  {/* Opción: mes */}
-                  <button
-                    onClick={() => {
-                      const datos = getDatosMes();
-                      if (datos.length === 0) { alert('No hay datos para este mes'); return; }
-                      exportarResumenPeriodo(datos, 'Mes');
-                      setShowExportMenu(false);
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-lila-suave hover:text-lila transition-colors text-left"
-                  >
-                    <span className="text-base">🗓️</span>
-                    <div>
-                      <p>Este mes</p>
-                      <p className="text-[10px] text-gray-400 font-medium capitalize">{labelMes()}</p>
-                    </div>
-                  </button>
-
-                  <div className="border-t-2 border-emerald-100 my-1" />
-                  <p className="px-4 pt-2 pb-1 text-[9px] font-black text-emerald-600 uppercase tracking-widest">📊 Ganancia Real (Tickets)</p>
-
-                  <button
-                    onClick={() => { exportarTicketsXLSX(ticketsHoy, selectedISO); setShowExportMenu(false); }}
-                    disabled={ticketsHoy.length === 0}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-emerald-50 hover:text-emerald-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
-                  >
-                    <span className="text-base">💰</span>
-                    <div>
-                      <p>Ganancia — Este día</p>
-                      <p className="text-[10px] text-emerald-600 font-bold">
-                        {ticketsHoy.length} ticket{ticketsHoy.length !== 1 ? 's' : ''} · Gs {formatGs(gananciaHoy)}
-                      </p>
-                    </div>
-                  </button>
-
-                  <div className="border-t border-gray-50" />
-
-                  <button
-                    onClick={() => { exportarTicketsXLSX(ticketsSemana, 'semana_' + selectedISO); setShowExportMenu(false); }}
-                    disabled={ticketsSemana.length === 0}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-emerald-50 hover:text-emerald-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
-                  >
-                    <span className="text-base">💰</span>
-                    <div>
-                      <p>Ganancia — Esta semana</p>
-                      <p className="text-[10px] text-emerald-600 font-bold">
-                        {ticketsSemana.length} ticket{ticketsSemana.length !== 1 ? 's' : ''} · Gs {formatGs(gananciaSemana)}
-                      </p>
-                    </div>
-                  </button>
-
-                  <div className="border-t border-gray-50" />
-
-                  <button
-                    onClick={() => { exportarTicketsXLSX(ticketsMes, labelMes()); setShowExportMenu(false); }}
-                    disabled={ticketsMes.length === 0}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-emerald-50 hover:text-emerald-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
-                  >
-                    <span className="text-base">💰</span>
-                    <div>
-                      <p>Ganancia — Este mes</p>
-                      <p className="text-[10px] text-emerald-600 font-bold capitalize">
-                        {ticketsMes.length} ticket{ticketsMes.length !== 1 ? 's' : ''} · Gs {formatGs(gananciaMes)}
-                      </p>
-                    </div>
-                  </button>
+                  {[
+                    { tipo: 'Día' as const,    icono: '📅', titulo: 'Este día',    etiqueta: selectedDate,       tickets: ticketsHoy,    cajas: displayData ? [displayData] : [], ganancia: gananciaHoy },
+                    { tipo: 'Semana' as const, icono: '📆', titulo: 'Esta semana', etiqueta: etiquetaSemana(),   tickets: ticketsSemana, cajas: datosSemana,                        ganancia: gananciaSemana },
+                    { tipo: 'Mes' as const,    icono: '🗓️', titulo: 'Este mes',    etiqueta: labelMes(),         tickets: ticketsMes,    cajas: datosMes,                           ganancia: gananciaMes },
+                  ].map((op, i) => (
+                    <React.Fragment key={op.tipo}>
+                      {i > 0 && <div className="border-t border-gray-50" />}
+                      <button
+                        onClick={() => {
+                          exportarPeriodoExcel({ tipo: op.tipo, etiqueta: op.etiqueta, local: LOCAL_LABELS[local], tickets: op.tickets, cajas: op.cajas });
+                          setShowExportMenu(false);
+                        }}
+                        disabled={op.tickets.length === 0 && op.cajas.length === 0}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-sm font-bold text-gray-700 hover:bg-lila-suave hover:text-lila transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-left"
+                      >
+                        <span className="text-base">{op.icono}</span>
+                        <div>
+                          <p>{op.titulo}</p>
+                          <p className="text-[10px] text-gray-400 font-medium capitalize">{op.etiqueta}</p>
+                          <p className="text-[10px] text-emerald-600 font-bold">
+                            {op.tickets.length} ticket{op.tickets.length !== 1 ? 's' : ''} · Ganancia Gs {formatGs(op.ganancia)}
+                          </p>
+                        </div>
+                      </button>
+                    </React.Fragment>
+                  ))}
+                  <p className="px-4 py-2 text-[10px] text-gray-400 border-t border-gray-100 leading-snug">
+                    Hoja "Resumen" + una hoja por ticket con costo y ganancia.
+                  </p>
 
                 </motion.div>
               )}
@@ -836,7 +722,7 @@ export default function Caja() {
                 <button onClick={() => setViewingHistory(false)}
                   className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-lila text-white font-bold text-sm hover:bg-lila/90 transition-colors">
                   <ArrowUpCircle size={16} className="rotate-[-90deg]" />
-                  Volver a caja actual
+                  {cajaNoAbierta ? 'Volver a apertura de caja' : 'Volver a caja actual'}
                 </button>
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={17} />

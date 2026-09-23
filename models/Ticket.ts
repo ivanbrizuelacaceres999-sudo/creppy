@@ -24,18 +24,34 @@ const TicketLineaSchema = new mongoose.Schema({
 
   totalLinea:    { type: Number, required: true },
   gananciaLinea: { type: Number, default: 0 },
+
+  // Mozo/usuario que cargó el producto (vacío en tickets viejos y en agregados).
+  cargadoPor:    { type: String, default: '' },
 }, { _id: false });
 
 const TicketSchema = new mongoose.Schema({
   canal: {
     type: String,
-    enum: ['mesa', 'delivery'],
+    // ⚠️ 'retiro' agregado: antes faltaba y hacía que crearTicket() fallara
+    // en silencio para los pedidos "a retirar" (nunca se guardaban).
+    // ⚠️ 'venta' agregado: mismo problema pero para el mostrador rápido
+    // (Ventas.tsx) — sin esto, cada venta ahí fallaba la validación de
+    // Mongoose al crear el ticket y no quedaba guardada.
+    enum: ['mesa', 'delivery', 'retiro', 'venta'],
     required: true,
     index: true,
   },
 
   referencia: { type: Number, required: true },
   usuario:    { type: String, default: '' },
+
+  // 'creppy' | 'senor-mostaza' — local que generó la venta.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
+  },
 
   abiertaEn: { type: Date, default: null },
   cerradaEn: { type: Date, default: Date.now },
@@ -76,6 +92,7 @@ const TicketSchema = new mongoose.Schema({
 });
 
 TicketSchema.index({ canal: 1, cerradaEn: -1 });
+TicketSchema.index({ local: 1, cerradaEn: -1 });
 TicketSchema.index({ cerradaEn: -1 });
 // Índice para búsqueda por cliente (estadísticas)
 TicketSchema.index({ 'cliente.nombre': 1 });

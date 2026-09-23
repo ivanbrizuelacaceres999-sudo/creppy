@@ -24,10 +24,14 @@ const IMPRESORA_NOMBRE = process.env.CREPPY_IMPRESORA || '';
 const PAPER_WIDTH      = 80; // mm
 
 // ── URL de la app ────────────────────────────────────────────
+// En producción, server.ts sirve el build de React (dist/) como estáticos
+// en el mismo puerto que la API (3000, su default — ver server.ts:42) — no
+// hay un puerto 3001 separado. Antes esto apuntaba a :3001, que nadie
+// escuchaba nunca: la ventana cargaba una URL muerta y quedaba en blanco.
 const isDev = !app.isPackaged;
 const APP_URL = isDev
   ? 'http://localhost:5173'
-  : 'http://localhost:3001';
+  : 'http://localhost:3000';
 
 // ── Backend integrado ─────────────────────────────────────────
 let serverProcess = null;
@@ -57,7 +61,15 @@ async function startBackend() {
   serverProcess.stdout?.on('data', d => console.log('[server]', d.toString().trim()));
   serverProcess.stderr?.on('data', d => console.error('[server]', d.toString().trim()));
   serverProcess.on('error', err => console.error('[server] error:', err));
-  await waitForServer('http://localhost:3001');
+  // Esta PC es el servidor y el puesto de impresión: las comandas que
+  // mandan los mozos (sin impresora propia) llegan acá y se imprimen sin
+  // diálogo, sin depender de que haya una sesión abierta en la ventana.
+  serverProcess.on('message', (msg) => {
+    if (msg && msg.tipo === 'imprimir-comanda' && typeof msg.html === 'string') {
+      imprimirHTMLSilencioso(msg.html).catch(err => console.error('❌ Comanda remota:', err));
+    }
+  });
+  await waitForServer('http://localhost:3000');
 }
 
 let mainWindow = null;
@@ -102,7 +114,7 @@ function createWindow() {
 //  Acá creamos una BrowserWindow oculta, cargamos el HTML, y
 //  disparamos webContents.print({ silent: true }).
 // ─────────────────────────────────────────────────────────────
-ipcMain.handle('imprimir-html-directo', async (_event, html) => {
+function imprimirHTMLSilencioso(html) {
   return new Promise((resolve) => {
 
     // ── Inyectar CSS directamente en el HTML ANTES de cargarlo ──
@@ -156,7 +168,15 @@ ipcMain.handle('imprimir-html-directo', async (_event, html) => {
     //   webPreferences: { nodeIntegration: false, contextIsolation: true, javascript: true },
     // });
 
+    // 'did-finish-load' puede dispararse más de una vez para una misma
+    // navegación a una URL data: (ej. si Chromium hace un commit interno
+    // extra) — sin este flag, doPrint() corría dos veces y salían dos
+    // tickets impresos por un solo click.
+    let impreso = false;
     const doPrint = async () => {
+      if (impreso) return;
+      impreso = true;
+
       // Igual que el sistema anterior: no pasamos pageSize.
       // La impresora térmica usa su propio driver para cortar el papel.
       // Solo esperamos que el contenido renderice antes de imprimir.
@@ -195,7 +215,9 @@ ipcMain.handle('imprimir-html-directo', async (_event, html) => {
     const encoded = Buffer.from(htmlFixed, 'utf-8').toString('base64');
     printWin.loadURL(`data:text/html;base64,${encoded}`);
   });
-});
+}
+
+ipcMain.handle('imprimir-html-directo', (_event, html) => imprimirHTMLSilencioso(html));
 
 // ── Listar impresoras (útil para configurar) ────────────────
 ipcMain.handle('listar-impresoras', async () => {

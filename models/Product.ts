@@ -14,6 +14,17 @@ const ProductSchema = new mongoose.Schema({
 
   categoria:  { type: String, default: 'Otros' },
 
+  // ── Local de origen ────────────────────────────────
+  // El catálogo y el stock son compartidos entre ambos locales —
+  // cualquiera puede vender cualquier producto. Este campo es solo
+  // metadata: de qué local es "originario" el producto, para poder
+  // reportar venta cruzada entre locales en Estadísticas.
+  localOrigen: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    default: 'creppy',
+  },
+
   // ── Tipo de producto ──────────────────────────────
   // 'simple'  = producto normal con insumos
   // 'combo'   = conjunto de otros productos simples

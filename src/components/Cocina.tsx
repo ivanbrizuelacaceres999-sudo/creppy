@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ChefHat, CheckCircle, Clock, Utensils, Truck, ShoppingBag, Check } from 'lucide-react';
+import { ChefHat, CheckCircle, Clock, Utensils, Truck, ShoppingBag, ShoppingCart, Check, AlertTriangle, StickyNote, Store } from 'lucide-react';
 import { api, socket } from '../api';
+import { Local, LOCAL_LABELS } from '../types';
 
 interface KitchenItem {
   itemId?: string;
@@ -16,8 +17,11 @@ interface KitchenItem {
 
 interface KitchenOrder {
   _id: string;
-  tipo: 'mesa' | 'delivery' | 'retiro';
+  tipo: 'mesa' | 'delivery' | 'retiro' | 'venta';
   referencia: string;
+  // Cocina es compartida entre locales (no se filtra) — este campo es solo
+  // para el badge, así los cocineros distinguen "Mesa 5" de un local u otro.
+  local?: Local;
   items: KitchenItem[];
   comentarios?: string;
   listo: boolean;
@@ -27,27 +31,24 @@ interface KitchenOrder {
 const ALERTA_MIN = 17;
 
 const getTipoIcon = (tipo: string) => {
-  if (tipo === 'mesa')     return <Utensils />;
-  if (tipo === 'delivery') return <Truck />;
-  return <ShoppingBag />;
+  if (tipo === 'mesa')     return <Utensils size={20} />;
+  if (tipo === 'delivery') return <Truck size={20} />;
+  if (tipo === 'venta')    return <ShoppingCart size={20} />;
+  return <ShoppingBag size={20} />;
 };
 
 const getTipoLabel = (tipo: string, ref: string) => {
   if (tipo === 'mesa')     return `Mesa ${ref}`;
   if (tipo === 'delivery') return `Delivery ${ref}`;
+  if (tipo === 'venta')    return `Pedido ${ref}`;
   return `Retiro ${ref}`;
 };
 
 const getTipoBadge = (tipo: string) => {
   if (tipo === 'mesa')     return { bg: 'bg-orange-100', text: 'text-orange-700', label: 'Salón' };
   if (tipo === 'delivery') return { bg: 'bg-blue-100',   text: 'text-blue-700',   label: 'Delivery' };
-  return                          { bg: 'bg-amarillo',    text: 'text-lila-oscuro', label: 'A Retirar' };
-};
-
-const getTipoBorder = (tipo: string) => {
-  if (tipo === 'mesa')     return 'border-orange-500';
-  if (tipo === 'delivery') return 'border-blue-500';
-  return 'border-yellow-500';
+  if (tipo === 'venta')    return { bg: 'bg-pink-100',   text: 'text-pink-700',   label: 'Mostrador' };
+  return                          { bg: 'bg-amarillo/20',  text: 'text-lila-oscuro', label: 'A Retirar' };
 };
 
 export default function Cocina() {
@@ -101,120 +102,129 @@ export default function Cocina() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
-        <AnimatePresence>
-          {orders.map((order) => {
-            const elapsed = getElapsedTime(order.createdAt);
-            const isLate  = elapsed >= ALERTA_MIN;
-            const badge   = getTipoBadge(order.tipo);
-            const todosListos = order.items.every(i => i.estado === 'listo' || i.estado === 'entregado');
+      {orders.length > 0 && (
+        <div
+          className="grid gap-4 items-start"
+          style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))' }}
+        >
+          <AnimatePresence>
+            {orders.map((order) => {
+                const elapsed = getElapsedTime(order.createdAt);
+                const isLate  = elapsed >= ALERTA_MIN;
+                const badge   = getTipoBadge(order.tipo);
+                const todosListos = order.items.every(i => i.estado === 'listo' || i.estado === 'entregado');
 
-            return (
-              <motion.div
-                key={order._id}
-                layout
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
-                className={`card border-t-4 flex flex-col h-full transition-colors duration-500 ${
-                  isLate ? 'border-red-700 bg-red-600 shadow-xl shadow-red-300' : getTipoBorder(order.tipo)
-                }`}
-              >
-                <div className="flex justify-between items-start mb-4">
-                  <div>
-                    <h3 className={`text-2xl font-black flex items-center gap-2 ${isLate ? 'text-white' : 'text-gray-800'}`}>
-                      <span className={isLate ? 'text-white' : 'text-lila'}>{getTipoIcon(order.tipo)}</span>
-                      {getTipoLabel(order.tipo, order.referencia)}
-                    </h3>
-                    <div className="flex items-center gap-3 mt-1">
-                      <p className={`text-xs flex items-center gap-1 font-medium ${isLate ? 'text-red-100' : 'text-gray-500'}`}>
-                        <Clock size={12} /> {new Date(order.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </p>
-                      <div className={`flex items-center gap-1 px-3 py-1 rounded-full text-sm font-black ${
-                        isLate
-                          ? 'bg-red-600 text-white text-base px-4 py-1.5 shadow-lg shadow-red-300'
-                          : 'bg-gray-100 text-gray-600'
-                      }`}>
-                        <Clock size={isLate ? 16 : 10} />
-                        {isLate ? `⚠ ${elapsed} MIN` : `${elapsed} min`}
-                      </div>
-                    </div>
-                  </div>
-                  <span className={`text-[10px] font-black px-2 py-1 rounded-full uppercase tracking-wider ${badge.bg} ${badge.text}`}>
-                    {badge.label}
-                  </span>
-                </div>
-
-                {/* Items con estado individual y botón mark listo */}
-                <div className="flex-1 space-y-3">
-                  {order.items.map((item, idx) => {
-                    const itemListo = item.estado === 'listo' || item.estado === 'entregado';
-                    const itemId = item.itemId || item._id || '';
-                    return (
-                      <div
-                        key={idx}
-                        className={`p-3 rounded-xl border-2 transition-all ${
-                          itemListo
-                            ? 'bg-green-50 border-green-300 opacity-70'
-                            : 'bg-white border-white/30'
-                        }`}
-                      >
-                        <div className="flex justify-between items-start gap-2">
-                          <div className="flex-1 min-w-0">
-                            <div className={`font-bold ${isLate && !itemListo ? 'text-gray-900' : 'text-gray-800'} ${itemListo ? 'line-through text-green-700' : ''}`}>
-                              {item.cantidad}× {item.consumicion}
-                            </div>
-                            {item.agregados?.length > 0 && (
-                              <div className="text-xs text-lila-oscuro font-bold mt-1 uppercase tracking-tight">
-                                + {item.agregados.join(', ')}
-                              </div>
-                            )}
-                            {item.nota && (
-                              <div className="text-xs text-orange-600 font-bold italic mt-1">
-                                📝 {item.nota}
-                              </div>
-                            )}
-                          </div>
-                          {!itemListo && itemId && (
-                            <button
-                              onClick={() => handleMarkItemListo(order._id, itemId)}
-                              className="shrink-0 bg-green-100 hover:bg-green-500 hover:text-white text-green-700 font-bold p-2 rounded-lg transition-all border border-green-300"
-                              title="Marcar este ítem como listo"
-                            >
-                              <Check size={16} />
-                            </button>
-                          )}
-                          {itemListo && (
-                            <span className="text-green-600 font-black text-xs px-2 py-1 bg-green-100 rounded-lg flex items-center gap-1">
-                              <Check size={12} /> Listo
+                return (
+                  <motion.div
+                    key={order._id}
+                    layout
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    className={`flex flex-col rounded-xl border shadow-sm overflow-hidden ${isLate ? 'bg-red-50 border-red-300' : 'bg-white border-gray-300'}`}
+                  >
+                    {/* ── Encabezado de tarjeta (estilo planilla) ── */}
+                    <div className={`px-4 py-3 border-b-2 ${
+                      isLate ? 'bg-red-600 border-red-800 text-white' : 'bg-gray-100 border-gray-300 text-gray-800'
+                    }`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-black text-lg uppercase tracking-tight truncate">
+                          {getTipoIcon(order.tipo)} {getTipoLabel(order.tipo, order.referencia)}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {order.local && (
+                            <span className={`flex items-center gap-1 text-xs font-black px-2 py-1 rounded uppercase tracking-wider ${
+                              isLate ? 'bg-white/20 text-white' : 'bg-lila-suave text-lila-oscuro'
+                            }`}>
+                              <Store size={11} /> {LOCAL_LABELS[order.local]}
                             </span>
                           )}
+                          <span className={`text-xs font-black px-2 py-1 rounded uppercase tracking-wider ${
+                            isLate ? 'bg-white/20 text-white' : `${badge.bg} ${badge.text}`
+                          }`}>
+                            {badge.label}
+                          </span>
                         </div>
                       </div>
-                    );
-                  })}
-                  {order.comentarios && (
-                    <div className="bg-yellow-400 p-2 rounded-lg border border-yellow-300 text-xs text-gray-900 font-bold italic">
-                      ⚠ Nota: {order.comentarios}
+                      <div className="flex items-center gap-2 mt-1.5 text-sm font-bold">
+                        <Clock size={14} />
+                        {new Date(order.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        <span className="opacity-60">·</span>
+                        {isLate && <AlertTriangle size={16} />}
+                        {elapsed} min
+                      </div>
                     </div>
-                  )}
-                </div>
 
-                <button
-                  onClick={() => handleCompleteOrder(order._id)}
-                  className={`mt-6 w-full btn-primary flex items-center justify-center gap-2 py-4 text-lg shadow-lg active:scale-95 transition-transform ${
-                    todosListos
-                      ? 'bg-green-600 hover:bg-green-700'
-                      : 'bg-green-500 hover:bg-green-600'
-                  }`}
-                >
-                  <CheckCircle size={24} /> {todosListos ? 'Cerrar pedido' : 'Pedido Listo'}
-                </button>
-              </motion.div>
-            );
-          })}
-        </AnimatePresence>
-      </div>
+                    {/* ── Filas de ítems (una fila de planilla por ítem) ── */}
+                    <div className="flex-1">
+                      {order.items.map((item, idx) => {
+                        const itemListo = item.estado === 'listo' || item.estado === 'entregado';
+                        const itemId = item.itemId || item._id || '';
+                        return (
+                          <div
+                            key={idx}
+                            className={`grid grid-cols-[42px_1fr_52px] items-start gap-3 px-4 py-3 border-b border-gray-200 text-base ${
+                              itemListo ? 'bg-green-50 opacity-70' : idx % 2 === 0 ? 'bg-white' : 'bg-gray-50/70'
+                            }`}
+                          >
+                            <span className="font-mono font-black text-gray-400 tabular-nums">{item.cantidad}×</span>
+                            <div className="min-w-0">
+                              <div className={`font-semibold truncate ${itemListo ? 'line-through text-green-700' : 'text-gray-800'}`}>
+                                {item.consumicion}
+                              </div>
+                              {item.agregados?.length > 0 && (
+                                <div className="text-sm text-lila-oscuro font-bold mt-1 uppercase tracking-tight">
+                                  {item.agregados.map((ag: string, agIdx: number) => (
+                                    <div key={agIdx}>+ {ag}</div>
+                                  ))}
+                                </div>
+                              )}
+                              {item.nota && (
+                                <div className="flex items-start gap-1 text-sm text-orange-600 font-bold mt-1">
+                                  <StickyNote size={14} className="shrink-0 mt-0.5" /> {item.nota}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex justify-center">
+                              {!itemListo && itemId && (
+                                <button
+                                  onClick={() => handleMarkItemListo(order._id, itemId)}
+                                  className="w-12 h-12 flex items-center justify-center bg-green-100 hover:bg-green-500 hover:text-white text-green-700 font-bold rounded-lg transition-all border border-green-300 cursor-pointer"
+                                  title="Marcar este ítem como listo"
+                                  aria-label="Marcar ítem como listo"
+                                >
+                                  <Check size={21} />
+                                </button>
+                              )}
+                              {itemListo && (
+                                <Check size={21} className="text-green-600" />
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {order.comentarios && (
+                        <div className="flex items-start gap-2 bg-yellow-100 px-4 py-3 border-b border-yellow-200 text-sm text-gray-900 font-bold">
+                          <AlertTriangle size={16} className="shrink-0 mt-0.5 text-yellow-700" /> {order.comentarios}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* ── Pie de columna (acción, fija abajo) ── */}
+                    <button
+                      onClick={() => handleCompleteOrder(order._id)}
+                      className={`mt-auto w-full flex items-center justify-center gap-2 py-4 text-base font-black uppercase tracking-tight text-white transition-colors cursor-pointer ${
+                        todosListos ? 'bg-green-600 hover:bg-green-700' : 'bg-green-500 hover:bg-green-600'
+                      }`}
+                    >
+                      <CheckCircle size={23} /> {todosListos ? 'Cerrar pedido' : 'Pedido Listo'}
+                    </button>
+                  </motion.div>
+                );
+            })}
+          </AnimatePresence>
+        </div>
+      )}
 
       {orders.length === 0 && (
         <div className="flex flex-col items-center justify-center py-20 text-gray-400 space-y-4">

@@ -8,7 +8,7 @@ interface UserProfile {
   _id: string;
   username: string;
   password: string;
-  rol: 'admin' | 'mozo' | 'cocina';
+  rol: 'admin' | 'cajero' | 'mozo' | 'cocina';
   active: boolean;
 }
 
@@ -16,8 +16,9 @@ const roleColors = {
   admin:   'bg-purple-100 text-purple-700',
   mozo:    'bg-blue-100 text-blue-700',
   cocina:  'bg-orange-100 text-orange-700',
+  cajero:  'bg-green-100 text-green-700',
 };
-const roleLabel = { admin: 'Administrador', mozo: 'Mozo', cocina: 'Cocina' };
+const roleLabel = { admin: 'Administrador', cajero: 'Cajero', mozo: 'Mozo', cocina: 'Cocina' };
 
 export default function Usuarios() {
   const [usuarios,       setUsuarios]       = useState<UserProfile[]>([]);
@@ -316,6 +317,7 @@ export default function Usuarios() {
                     value={nuevoUsuario.rol}
                     onChange={e => setNuevoUsuario({ ...nuevoUsuario, rol: e.target.value as any })}>
                     <option value="mozo">Mozo</option>
+                    <option value="cajero">Cajero</option>
                     <option value="cocina">Cocina</option>
                     <option value="admin">Administrador</option>
                   </select>

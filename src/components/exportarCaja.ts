@@ -1,271 +1,228 @@
 /**
- * exportarCaja.ts
- * Exporta datos de caja a Excel usando SheetJS (xlsx).
+ * exportarCaja.ts — Exportación a Excel del registro de caja (día, semana o mes).
  *
- * Funciones:
- *  - exportarCajaAExcel(caja)           → Excel detallado de un solo día
- *  - exportarResumenPeriodo(dias, tipo) → Excel compacto de semana o mes
- *    Hoja 1 "Resumen"  → 1 fila por día   (muy corto)
- *    Hoja 2 "Mesas"    → todas las mesas del período
+ * Un solo libro por período:
+ *  - Hoja "Resumen": ventas, costo, GANANCIA REAL, totales por método de
+ *    pago y por canal, desglose por día (semana/mes), movimientos de caja y
+ *    lista de tickets con enlace a su hoja.
+ *  - Una hoja por ticket: copia del ticket con sus productos, precio de
+ *    costo, pagos y la ganancia de ese ticket.
+ *
+ * Los montos se escriben como números (formato #.##0), así se pueden sumar
+ * y filtrar en Excel.
  */
 
 import * as XLSX from 'xlsx';
+import { ajustarPagosAlTotal } from '../lib/pagos';
 
-// ── Helpers ──────────────────────────────────────────────────
-const gs = (n: number): string =>
-  Math.round(n || 0).toLocaleString('es-PY').replace(/,/g, '.');
+type Celda = string | number | null;
+type Fila = Celda[];
 
-/** Convierte "dd/mm/yyyy" a Date para ordenar */
-const parseFecha = (f: string): Date => {
-  if (!f) return new Date(0);
-  if (f.includes('/')) {
-    const [d, m, y] = f.split('/');
-    return new Date(Number(y), Number(m) - 1, Number(d));
-  }
-  return new Date(f);
+const FORMATO_GS = '#,##0';
+
+const CANAL_LABEL: Record<string, string> = {
+  mesa: 'Mesa',
+  delivery: 'Delivery',
+  retiro: 'A Retirar',
+  venta: 'Venta rápida',
 };
+const canalLabel = (canal: string) => CANAL_LABEL[canal] || canal || '—';
 
-/** Calcula total de ventas de un registro de caja */
-const totalDelDia = (c: any): number =>
-  c.totalGeneral || c.totalEfectivo || 0;
+const fecha = (d: any) => (d ? new Date(d).toLocaleDateString('es-PY') : '—');
+const hora = (d: any) => (d ? new Date(d).toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' }) : '—');
+const pct = (parte: number, total: number) => (total > 0 ? `${((parte / total) * 100).toFixed(1)}%` : '0%');
+const suma = <T,>(xs: T[], f: (x: T) => number) => xs.reduce((s, x) => s + (Number(f(x)) || 0), 0);
 
-/** Calcula total de retiros de un registro de caja */
-const totalRetirosDia = (c: any): number =>
-  (c.retiros || []).reduce((s: number, r: any) => s + (r.monto || 0), 0);
+// Nombre de hoja: único, sin caracteres prohibidos y de 31 caracteres como máximo.
+const nombreHojaTicket = (t: any, i: number) =>
+  `${String(i + 1).padStart(3, '0')} ${canalLabel(t.canal)} ${t.referencia ?? ''}`
+    .replace(/[\\/?*[\]:]/g, '')
+    .slice(0, 31)
+    .trim();
 
-/** Método de pago de una mesa (normalizado) */
-const metodoMesa = (m: any): string => {
-  if (Array.isArray(m.pagos) && m.pagos.length > 0)
-    return m.pagos.map((p: any) => p.metodo).join(' + ');
-  return m.metodoPagoTotal || m.metodoPagoResumen || '—';
-};
-
-/** Total de una mesa (normalizado) */
-const totalMesa = (m: any): number => {
-  if (Array.isArray(m.pagos) && m.pagos.length > 0)
-    return m.pagos.reduce((s: number, p: any) => s + (p.monto || 0), 0);
-  return m.total || 0;
-};
-
-// ── Estilo base de celda encabezado ─────────────────────────
-const hdrStyle = {
-  font:    { bold: true, color: { rgb: 'FFFFFF' }, sz: 10 },
-  fill:    { fgColor: { rgb: '5B21B6' } },   // lila-oscuro
-  alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-  border: {
-    top:    { style: 'thin', color: { rgb: 'DDD6FE' } },
-    bottom: { style: 'thin', color: { rgb: 'DDD6FE' } },
-    left:   { style: 'thin', color: { rgb: 'DDD6FE' } },
-    right:  { style: 'thin', color: { rgb: 'DDD6FE' } },
-  },
-};
-
-const totalStyle = {
-  font:    { bold: true, sz: 10 },
-  fill:    { fgColor: { rgb: 'EDE9FE' } },
-  alignment: { horizontal: 'right' },
-};
-
-const numStyle = {
-  numFmt:    '#,##0',
-  alignment: { horizontal: 'right' },
-  font:      { sz: 10 },
-};
-
-const dateStyle = {
-  alignment: { horizontal: 'center' },
-  font:      { bold: true, sz: 10 },
-};
-
-/** Aplica estilos a un rango de celdas de una hoja */
-function applyStyles(ws: XLSX.WorkSheet, range: XLSX.Range, style: any) {
-  for (let R = range.s.r; R <= range.e.r; R++) {
-    for (let C = range.s.c; C <= range.e.c; C++) {
-      const addr = XLSX.utils.encode_cell({ r: R, c: C });
-      if (!ws[addr]) ws[addr] = { t: 'n', v: 0 };
-      ws[addr].s = style;
+// Arma la hoja y aplica: formato de guaraníes a los números, anchos de
+// columna y enlaces internos.
+function crearHoja(filas: Fila[], anchos: number[], enlaces: { fila: number; col: number; hoja: string }[] = []) {
+  const ws = XLSX.utils.aoa_to_sheet(filas);
+  const rango = XLSX.utils.decode_range(ws['!ref'] || 'A1');
+  for (let R = rango.s.r; R <= rango.e.r; R++) {
+    for (let C = rango.s.c; C <= rango.e.c; C++) {
+      const celda = ws[XLSX.utils.encode_cell({ r: R, c: C })];
+      if (celda && celda.t === 'n') celda.z = FORMATO_GS;
     }
   }
+  enlaces.forEach(({ fila, col, hoja }) => {
+    const celda = ws[XLSX.utils.encode_cell({ r: fila, c: col })];
+    if (celda) celda.l = { Target: `#'${hoja}'!A1`, Tooltip: `Ir a ${hoja}` };
+  });
+  ws['!cols'] = anchos.map(wch => ({ wch }));
+  return ws;
 }
 
-// ────────────────────────────────────────────────────────────
-// 1. EXPORTAR UN SOLO DÍA  (comportamiento original)
-// ────────────────────────────────────────────────────────────
-export function exportarCajaAExcel(caja: any) {
-  const fecha  = caja.fecha || 'sin-fecha';
-  const mesas  = caja.mesas  || [];
-  const retiros = caja.retiros || [];
+export interface ExportacionPeriodo {
+  tipo: 'Día' | 'Semana' | 'Mes';
+  etiqueta: string;          // ej. "23/09/2026", "22/09 al 28/09", "septiembre de 2026"
+  local: string;             // nombre visible del local
+  tickets: any[];            // tickets del período (ya filtrados por local)
+  cajas: any[];              // registros de caja del período (movimientos, caja inicial)
+}
 
-  // ── Hoja principal ──────────────────────────────────────
-  const rows: any[][] = [
-    ['RESUMEN DEL DÍA', fecha],
-    [],
-    ['Concepto', 'Monto (Gs)'],
-    ['Caja Inicial',              gs(caja.cajaInicial)],
-    ['Ventas Efectivo',           gs(caja.totalEfectivo)],
-    ['Ventas Tarjeta',            gs(caja.totalTarjeta)],
-    ['Ventas Transferencia',      gs(caja.totalTransferencia)],
-    ['Ventas QR',                 gs(caja.totalQR)],
-    ['Total Ventas',              gs(caja.totalGeneral)],
-    ['Total Retiros',             gs(totalRetirosDia(caja))],
-    ['Efectivo Neto en Caja',    gs((caja.totalEfectivo||0) + (caja.cajaInicial||0) - totalRetirosDia(caja))],
-  ];
+export function exportarPeriodoExcel({ tipo, etiqueta, local, tickets, cajas }: ExportacionPeriodo) {
+  const ts = [...tickets].sort((a, b) => new Date(a.cerradaEn).getTime() - new Date(b.cerradaEn).getTime());
+  const hojasTicket = ts.map(nombreHojaTicket);
 
-  const ws1 = XLSX.utils.aoa_to_sheet(rows);
+  // ── Totales de ventas (desde los tickets: son lo realmente cobrado) ──
+  const subtotal   = suma(ts, t => t.subtotal);
+  const descuentos = suma(ts, t => t.descuento);
+  const cobrado    = suma(ts, t => t.totalCobrado);
+  const costo      = suma(ts, t => t.totalCosto);
+  const ganancia   = suma(ts, t => t.gananciaTotal);
 
-  // ── Hoja mesas ──────────────────────────────────────────
-  const mesaRows: any[][] = [
-    ['Mesa / Delivery', 'Cantidad Ítems', 'Método de Pago', 'Total (Gs)'],
-    ...mesas.map((m: any) => [
-      m.numero === 'delivery' ? 'Delivery' : `Mesa ${m.numero}`,
-      (m.filas ?? m.items ?? []).length,
-      metodoMesa(m),
-      gs(totalMesa(m)),
-    ]),
-    [],
-    ['', '', 'TOTAL DÍA', gs(caja.totalGeneral)],
-  ];
-  const ws2 = XLSX.utils.aoa_to_sheet(mesaRows);
+  // Tickets viejos pueden tener pagos por encima de lo cobrado (vuelto que se
+  // guardó como pago): se ajustan a lo realmente cobrado para no inflar el resumen.
+  const porMetodo = new Map<string, number>();
+  ts.forEach(t => ajustarPagosAlTotal(t.pagos || [], Number(t.totalCobrado) || 0).forEach((p: any) => {
+    const metodo = p.metodo || 'Sin definir';
+    porMetodo.set(metodo, (porMetodo.get(metodo) || 0) + (Number(p.monto) || 0));
+  }));
 
-  // ── Hoja retiros ────────────────────────────────────────
-  const retiroRows: any[][] = [
-    ['Descripción', 'Monto (Gs)'],
-    ...retiros.map((r: any) => [r.descripcion, gs(r.monto)]),
-    [],
-    ['TOTAL RETIROS', gs(totalRetirosDia(caja))],
-  ];
-  const ws3 = XLSX.utils.aoa_to_sheet(retiroRows);
+  // ── Movimientos de caja (desde los registros de caja) ──
+  const movimientos = cajas.flatMap(c => [
+    ...(c.retiros || []).map((r: any) => ({ fecha: c.fecha, hora: r.hora || '', tipo: 'Retiro', descripcion: r.descripcion || '', monto: -(Number(r.monto) || 0) })),
+    ...(c.ingresos || []).map((r: any) => ({ fecha: c.fecha, hora: r.hora || '', tipo: 'Ingreso', descripcion: r.descripcion || '', monto: Number(r.monto) || 0 })),
+  ]);
+  const totalRetiros  = -suma(movimientos.filter(m => m.monto < 0), m => m.monto);
+  const totalIngresos = suma(movimientos.filter(m => m.monto > 0), m => m.monto);
+
+  // ── Hoja Resumen ─────────────────────────────────────────
+  const R: Fila[] = [];
+  const enlaces: { fila: number; col: number; hoja: string }[] = [];
+  R.push([`${local} — Registro de caja`]);
+  R.push([`${tipo}: ${etiqueta}`]);
+  R.push([`Generado: ${new Date().toLocaleString('es-PY')}`]);
+  R.push([]);
+  R.push(['VENTAS', 'Gs']);
+  R.push(['Tickets', ts.length]);
+  R.push(['Facturación (antes de descuentos)', subtotal]);
+  R.push(['Descuentos', -descuentos]);
+  R.push(['Total cobrado', cobrado]);
+  R.push(['Costo de lo vendido', -costo]);
+  R.push(['★ GANANCIA REAL', ganancia]);
+  R.push(['Margen sobre lo cobrado', pct(ganancia, cobrado)]);
+  R.push([]);
+
+  R.push(['POR MÉTODO DE PAGO', 'Gs', '% del total']);
+  [...porMetodo.entries()].sort((a, b) => b[1] - a[1]).forEach(([metodo, monto]) => R.push([metodo, monto, pct(monto, cobrado)]));
+  if (porMetodo.size === 0) R.push(['Sin pagos registrados']);
+  R.push([]);
+
+  R.push(['POR CANAL', 'Tickets', 'Cobrado', 'Costo', 'Ganancia', 'Margen']);
+  Object.keys(CANAL_LABEL).forEach(canal => {
+    const delCanal = ts.filter(t => t.canal === canal);
+    if (!delCanal.length) return;
+    const cob = suma(delCanal, t => t.totalCobrado);
+    const gan = suma(delCanal, t => t.gananciaTotal);
+    R.push([canalLabel(canal), delCanal.length, cob, suma(delCanal, t => t.totalCosto), gan, pct(gan, cob)]);
+  });
+  R.push([]);
+
+  if (tipo !== 'Día') {
+    R.push(['POR DÍA', 'Tickets', 'Cobrado', 'Costo', 'Ganancia', 'Margen']);
+    const porDia = new Map<string, any[]>();
+    ts.forEach(t => { const f = fecha(t.cerradaEn); porDia.set(f, [...(porDia.get(f) || []), t]); });
+    porDia.forEach((delDia, f) => {
+      const cob = suma(delDia, t => t.totalCobrado);
+      const gan = suma(delDia, t => t.gananciaTotal);
+      R.push([f, delDia.length, cob, suma(delDia, t => t.totalCosto), gan, pct(gan, cob)]);
+    });
+    R.push([]);
+  }
+
+  R.push(['MOVIMIENTOS DE CAJA', 'Gs']);
+  if (tipo === 'Día' && cajas[0]) {
+    const cajaInicial = Number(cajas[0].cajaInicial) || 0;
+    R.push(['Caja inicial', cajaInicial]);
+    R.push(['Ventas en efectivo', porMetodo.get('Efectivo') || 0]);
+    R.push(['Retiros de dinero', -totalRetiros]);
+    R.push(['Ingresos de dinero', totalIngresos]);
+    R.push(['Efectivo que debería haber en caja', cajaInicial + (porMetodo.get('Efectivo') || 0) - totalRetiros + totalIngresos]);
+  } else {
+    R.push(['Retiros de dinero', -totalRetiros]);
+    R.push(['Ingresos de dinero', totalIngresos]);
+  }
+  if (movimientos.length) {
+    R.push(['Fecha', 'Hora', 'Tipo', 'Descripción', 'Monto']);
+    movimientos.forEach(m => R.push([m.fecha || '—', m.hora || '—', m.tipo, m.descripcion || '—', m.monto]));
+  }
+  R.push([]);
+
+  R.push(['TICKETS', 'Fecha', 'Hora', 'Canal', 'Ref.', 'Cliente', 'Pagos', 'Cobrado', 'Costo', 'Ganancia', 'Ver']);
+  ts.forEach((t, i) => {
+    R.push([
+      i + 1, fecha(t.cerradaEn), hora(t.cerradaEn), canalLabel(t.canal), t.referencia ?? '',
+      t.cliente?.nombre || '',
+      (t.pagos || []).map((p: any) => p.metodo).join(' + ') || '—',
+      Number(t.totalCobrado) || 0, Number(t.totalCosto) || 0, Number(t.gananciaTotal) || 0,
+      'Ver ticket →',
+    ]);
+    enlaces.push({ fila: R.length - 1, col: 10, hoja: hojasTicket[i] });
+  });
+  if (!ts.length) R.push(['No hay tickets en este período']);
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws1, 'Resumen');
-  XLSX.utils.book_append_sheet(wb, ws2, 'Mesas');
-  XLSX.utils.book_append_sheet(wb, ws3, 'Retiros');
+  XLSX.utils.book_append_sheet(wb, crearHoja(R, [34, 14, 14, 14, 14, 20, 26, 14, 14, 14, 13], enlaces), 'Resumen');
 
-  XLSX.writeFile(wb, `caja_${fecha.replace(/\//g, '-')}.xlsx`);
-}
+  // ── Una hoja por ticket ──────────────────────────────────
+  ts.forEach((t, i) => {
+    const T: Fila[] = [];
+    const cliente = [t.cliente?.nombre, t.cliente?.telefono, t.cliente?.direccion, t.cliente?.ruc && `RUC ${t.cliente.ruc}`]
+      .filter(Boolean).join(' · ');
+    T.push([`${local} — ${canalLabel(t.canal)} ${t.referencia ?? ''}`]);
+    T.push(['Fecha', `${fecha(t.cerradaEn)} ${hora(t.cerradaEn)}`]);
+    if (t.abiertaEn) T.push(['Abierta', `${fecha(t.abiertaEn)} ${hora(t.abiertaEn)}`]);
+    T.push(['Usuario', t.usuario || '—']);
+    if (cliente) T.push(['Cliente', cliente]);
+    T.push([]);
 
-// ────────────────────────────────────────────────────────────
-// 2. EXPORTAR RESUMEN DE SEMANA O MES  (compacto, profesional)
-// ────────────────────────────────────────────────────────────
-export function exportarResumenPeriodo(dias: any[], tipo: 'Semana' | 'Mes') {
-  if (!dias || dias.length === 0) return;
-
-  // Ordenar los días cronológicamente
-  const ordenados = [...dias].sort((a, b) =>
-    parseFecha(a.fecha).getTime() - parseFecha(b.fecha).getTime()
-  );
-
-  const primerDia = ordenados[0]?.fecha || '';
-  const ultimoDia = ordenados[ordenados.length - 1]?.fecha || '';
-  const titulo    = tipo === 'Semana'
-    ? `Semana del ${primerDia} al ${ultimoDia}`
-    : `Mes de ${primerDia.split('/').slice(1).join('/')}`;
-
-  // ────────────────────────────────────────────────────────
-  // HOJA 1: RESUMEN   — 1 fila por día
-  // ────────────────────────────────────────────────────────
-  const COLS_RESUMEN = [
-    'Fecha',
-    'Efectivo (Gs)',
-    'Tarjeta (Gs)',
-    'Transf. (Gs)',
-    'QR (Gs)',
-    'Total Ventas (Gs)',
-    'Retiros (Gs)',
-    'Efectivo Neto (Gs)',
-  ];
-
-  let sumEf = 0, sumTar = 0, sumTrans = 0, sumQR = 0,
-      sumTot = 0, sumRet = 0, sumNeto = 0;
-
-  const resumenData: any[][] = [
-    [titulo],           // fila de título (se mergea después)
-    [],
-    COLS_RESUMEN,
-    ...ordenados.map(c => {
-      const ef    = c.totalEfectivo      || 0;
-      const tar   = c.totalTarjeta       || 0;
-      const trans = c.totalTransferencia || 0;
-      const qr    = c.totalQR            || 0;
-      const tot   = c.totalGeneral       || 0;
-      const ret   = totalRetirosDia(c);
-      const neto  = ef + (c.cajaInicial || 0) - ret;
-
-      sumEf += ef; sumTar += tar; sumTrans += trans; sumQR += qr;
-      sumTot += tot; sumRet += ret; sumNeto += neto;
-
-      return [c.fecha, gs(ef), gs(tar), gs(trans), gs(qr), gs(tot), gs(ret), gs(neto)];
-    }),
-    [],   // fila vacía antes del total
-    ['TOTAL PERÍODO', gs(sumEf), gs(sumTar), gs(sumTrans), gs(sumQR), gs(sumTot), gs(sumRet), gs(sumNeto)],
-  ];
-
-  const ws1 = XLSX.utils.aoa_to_sheet(resumenData);
-
-  // Anchos de columna
-  ws1['!cols'] = [
-    { wch: 14 }, // Fecha
-    { wch: 16 }, // Efectivo
-    { wch: 16 }, // Tarjeta
-    { wch: 16 }, // Transf
-    { wch: 14 }, // QR
-    { wch: 18 }, // Total
-    { wch: 14 }, // Retiros
-    { wch: 18 }, // Neto
-  ];
-
-  // Merge del título (fila 0, columnas 0..7)
-  ws1['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 7 } }];
-
-  // Estilos manuales (SheetJS CE soporta styles via xlsx-style o similar)
-  // Si usás sheetjs-pro podés aplicar hdrStyle, si no, los datos están igual
-  // sin estilos pero correctamente formateados.
-
-  // ────────────────────────────────────────────────────────
-  // HOJA 2: MESAS   — todas las mesas del período, agrupadas por día
-  // ────────────────────────────────────────────────────────
-  const COLS_MESAS = ['Fecha', 'Mesa / Delivery', 'Ítems', 'Método de Pago', 'Total (Gs)'];
-
-  const mesasData: any[][] = [COLS_MESAS];
-  let grandTotal = 0;
-
-  for (const caja of ordenados) {
-    const mesas = caja.mesas || [];
-    for (const m of mesas) {
-      const tot = totalMesa(m);
-      grandTotal += tot;
-      mesasData.push([
-        caja.fecha,
-        m.numero === 'delivery' ? '🛵 Delivery' : `Mesa ${m.numero}`,
-        (m.filas ?? m.items ?? []).length,
-        metodoMesa(m),
-        gs(tot),
+    T.push(['Cant.', 'Producto', 'Detalle', 'Precio unit.', 'Total', 'Costo unit.', 'Costo total', 'Ganancia', 'Cargó']);
+    (t.lineas || []).forEach((l: any) => {
+      const esAgregado = l.categoria === 'Agregados' && !(l.agregados || []).length;
+      T.push([
+        Number(l.cantidad) || 0,
+        esAgregado ? `   + ${l.producto}` : l.producto,
+        [l.nota && `Nota: ${l.nota}`].filter(Boolean).join(' '),
+        Number(l.precioVentaUnitario) || 0,
+        Number(l.totalLinea) || 0,
+        Math.round(Number(l.costoTotalUnitario) || 0),
+        Math.round((Number(l.costoTotalUnitario) || 0) * (Number(l.cantidad) || 0)),
+        Math.round(Number(l.gananciaLinea) || 0),
+        l.cargadoPor || '',
       ]);
-    }
-  }
+    });
+    T.push([]);
+    T.push(['', 'Subtotal', '', '', Number(t.subtotal) || 0]);
+    if (Number(t.descuento) > 0) T.push(['', 'Descuento', '', '', -Number(t.descuento)]);
+    T.push(['', 'TOTAL COBRADO', '', '', Number(t.totalCobrado) || 0]);
+    T.push([]);
+    T.push(['', 'PAGOS', 'Método', '', 'Monto']);
+    (t.pagos || []).forEach((p: any) => T.push(['', '', p.metodo || 'Sin definir', '', Number(p.monto) || 0]));
+    if (!(t.pagos || []).length) T.push(['', '', 'Sin pagos registrados']);
+    const excedente = suma(t.pagos || [], (p: any) => p.monto) - (Number(t.totalCobrado) || 0);
+    if (excedente > 0) T.push(['', '', 'Excedente (vuelto) no cobrado', '', -excedente]);
+    T.push([]);
+    T.push(['', 'Costo total', '', '', -Math.round(Number(t.totalCosto) || 0)]);
+    T.push(['', '★ GANANCIA DEL TICKET', '', '', Math.round(Number(t.gananciaTotal) || 0)]);
+    T.push(['', 'Margen', '', '', pct(Number(t.gananciaTotal) || 0, Number(t.totalCobrado) || 0)]);
+    T.push([]);
+    T.push(['← Volver al resumen']);
 
-  // Fila de total general
-  mesasData.push([]);
-  mesasData.push(['', '', '', 'TOTAL PERÍODO', gs(grandTotal)]);
+    XLSX.utils.book_append_sheet(
+      wb,
+      crearHoja(T, [8, 30, 22, 13, 13, 13, 13, 13, 14], [{ fila: T.length - 1, col: 0, hoja: 'Resumen' }]),
+      hojasTicket[i],
+    );
+  });
 
-  const ws2 = XLSX.utils.aoa_to_sheet(mesasData);
-  ws2['!cols'] = [
-    { wch: 14 }, // Fecha
-    { wch: 18 }, // Mesa
-    { wch: 8  }, // Ítems
-    { wch: 22 }, // Método
-    { wch: 16 }, // Total
-  ];
-
-  // ── Armar libro ─────────────────────────────────────────
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws1, 'Resumen');
-  XLSX.utils.book_append_sheet(wb, ws2, 'Detalle Mesas');
-
-  // Nombre de archivo
-  const slug = tipo === 'Semana'
-    ? `semana_${primerDia.replace(/\//g, '-')}_${ultimoDia.replace(/\//g, '-')}`
-    : `mes_${primerDia.split('/').slice(1).join('-')}`;
-
+  const slug = `${local}_${tipo}_${etiqueta}`.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_');
   XLSX.writeFile(wb, `caja_${slug}.xlsx`);
 }

@@ -41,13 +41,8 @@ export const MENU_ITEMS: MenuItem[] = [
   { nombre: "Fanta 250ml", precio: 4000, categoria: "Bebidas" },
 ];
 
-export const AGREGADOS = [
-  { nombre: "Dulce de leche", precio: 5000, categoria: "Dulces" },
-  { nombre: "Leche condensada", precio: 5000, categoria: "Dulces" },
-  { nombre: "Nutella", precio: 7000, categoria: "Dulces Premium" },
-  { nombre: "Ferrero Rocher", precio: 7000, categoria: "Dulces Premium" },
-  { nombre: "Queso muzarella", precio: 5000, categoria: "Salados" },
-  { nombre: "Panceta", precio: 4000, categoria: "Otros" },
-];
+// Agregados vienen 100% de la base de datos (productos con categoria "Agregados").
+// No hay fallback hardcodeado — se cargan desde Productos, igual que el resto del menú.
+export const AGREGADOS: { nombre: string; precio: number; categoria: string }[] = [];
 
 export const METODOS_PAGO = ["Efectivo", "Tarjeta", "Transferencia", "QR"];

@@ -1,0 +1,6 @@
+allowBuilds:
+  '@google/genai': false
+  '@swc/core': true
+  electron: true
+  esbuild: true
+  protobufjs: false

@@ -10,7 +10,7 @@ const path      = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const isWin = process.platform === 'win32';
-const npm   = isWin ? 'npm.cmd' : 'npm';
+const npm   = isWin ? 'pnpm.cmd' : 'pnpm';
 
 // ── Colores para la consola ──────────────────────────────────
 const C = {

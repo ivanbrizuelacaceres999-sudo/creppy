@@ -7,9 +7,10 @@ import {
 import {
   TrendingUp, AlertTriangle, Award, Flame,
   ChevronLeft, ChevronRight, Zap, ShieldAlert,
-  Package, X, Search, FileDown, PartyPopper,
+  Package, X, Search, FileDown, PartyPopper, Store, ArrowRightLeft,
 } from 'lucide-react';
 import { api } from '../api';
+import { Local, LOCAL_LABELS } from '../types';
 import * as XLSX from 'xlsx';
 
 // ─── Helpers ──────────────────────────────────────────────────
@@ -31,6 +32,21 @@ const nombreMesCorto = (mk: string) => {
   if (!mk) return '';
   const [y, m] = mk.split('-');
   return new Date(+y,+m-1,1).toLocaleDateString('es-PY',{month:'short'});
+};
+
+const diaKey = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+
+// Semana ISO 8601 (lunes a domingo) — mismo criterio que usan calendarios y planillas.
+const semanaKey = (d: Date) => {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const diaISO = (date.getUTCDay() + 6) % 7; // lunes=0 ... domingo=6
+  date.setUTCDate(date.getUTCDate() - diaISO + 3); // jueves de esta semana
+  const primerJueves = new Date(Date.UTC(date.getUTCFullYear(), 0, 4));
+  const nroSemana = 1 + Math.round(
+    ((date.getTime() - primerJueves.getTime()) / 86400000 - 3 + ((primerJueves.getUTCDay() + 6) % 7)) / 7
+  );
+  return `${date.getUTCFullYear()}-S${String(nroSemana).padStart(2, '0')}`;
 };
 
 // Solo desde dic 2025
@@ -318,8 +334,10 @@ function ProductCard({p,idx,onClick}:{p:any;idx:number;onClick?:()=>void}) {
 type Gran = 'semana'|'mes'|'anio';
 type ModalT = 'producto'|'ganadores'|'enriesgo'|'inflacion'|'supervivencia'|'horapico'|'mejormes'|null;
 
-export default function Estadisticas() {
+export default function Estadisticas({ local = 'creppy' }: { local?: Local }) {
   const [gran, setGran]               = useState<Gran>('mes');
+  const [cruces, setCruces]           = useState<any[]>([]);
+  const [busquedaCruces, setBusquedaCruces] = useState('');
   const [periodoMes, setPeriodoMes]   = useState(mesActual());
   const [periodoSem, setPeriodoSem]   = useState(0);
   const [periodoAnio, setPeriodoAnio] = useState(anioActual());
@@ -362,17 +380,29 @@ export default function Estadisticas() {
     const d=new Date(); d.setDate(d.getDate()+periodoSem*7); return mesKey(d);
   },[gran,periodoMes,periodoSem,periodoAnio]);
 
-  useEffect(()=>{ cargar(); },[mesParaAPI]);
+  useEffect(()=>{ cargar(); },[mesParaAPI, local]);
+
+  // Venta cruzada entre locales: no depende del local activo (siempre
+  // muestra ambas direcciones), se carga una sola vez.
+  useEffect(() => {
+    api.getVentaCruzada().then(r => { if (r?.ok) setCruces(r.cruces); }).catch(() => {});
+  }, []);
 
   const cargar = async () => {
     setLoading(true);
     try {
-      const [eq,inf,rent,cRes,tRes] = await Promise.all([
-        api.getEquilibrio(mesParaAPI),
+      // Todo en paralelo — antes reservas/eventos/productos se pedían en
+      // secuencia DESPUÉS del Promise.all principal, sumando sus latencias
+      // una atrás de otra en vez de solaparse.
+      const [eq, inf, rent, cRes, tRes, rRes, evRes, pRes] = await Promise.all([
+        api.getEquilibrio(mesParaAPI, local),
         api.getInflacionInsumos(),
-        api.getProductosRentabilidad(mesParaAPI, 100),
-        api.getCierresTodos(),
-        api.getTickets(),
+        api.getProductosRentabilidad(mesParaAPI, 100, local),
+        api.getCierresTodos(local),
+        api.getTickets({ local }),
+        (api as any).getReservas?.().catch(() => null) ?? Promise.resolve(null),
+        api.getEventosTodos().catch(() => null),
+        api.getProductos().catch(() => null),
       ]);
       setEquilibrio(eq);
       setInflacion(inf?.insumos??[]);
@@ -380,11 +410,9 @@ export default function Estadisticas() {
       const cv = (cRes?.ok?cRes.cierres:[]).filter((c:any)=>esFechaValida(c.fecha||c.createdAt));
       setCierres(cv);
       setTickets(tRes?.ok?tRes.tickets:[]);
-      // Cargar reservas y eventos (opcional, no rompe si falla)
-      try { const rRes = await (api as any).getReservas?.(); if (Array.isArray(rRes)) setReservas(rRes); } catch(_) {}
-      try { const evRes = await api.getEventosTodos(); if (Array.isArray(evRes)) setEventosAll(evRes); } catch(_) {}
-      // Cargar productos para el tab viejo
-      try { const pRes = await api.getProductos(); if (Array.isArray(pRes)) setProductosDB(pRes); } catch(_) {}
+      if (Array.isArray(rRes)) setReservas(rRes);
+      if (Array.isArray(evRes)) setEventosAll(evRes);
+      if (Array.isArray(pRes)) setProductosDB(pRes);
     } finally { setLoading(false); }
   };
 
@@ -477,6 +505,35 @@ export default function Estadisticas() {
     return {facturacion,unidades,mesas,ranking,ticketProm:mesas>0?facturacion/mesas:0};
   },[cierres]);
 
+  // Ganancia promedio por día / semana / mes — SOLO tickets (estadísticas
+  // nuevas). El promedio es sobre los períodos que tuvieron al menos una
+  // venta (no cuenta días/semanas/meses sin actividad como "ganancia 0").
+  const gananciaPromedios = useMemo(() => {
+    const porDia: Record<string, number> = {};
+    const porSemana: Record<string, number> = {};
+    const porMesLocal: Record<string, number> = {};
+    tickets.forEach(t => {
+      if (!t.cerradaEn) return;
+      const d = new Date(t.cerradaEn);
+      const g = t.gananciaTotal || 0;
+      porDia[diaKey(d)]           = (porDia[diaKey(d)]           || 0) + g;
+      porSemana[semanaKey(d)]     = (porSemana[semanaKey(d)]     || 0) + g;
+      porMesLocal[mesKey(d)]      = (porMesLocal[mesKey(d)]      || 0) + g;
+    });
+    const promedio = (mapa: Record<string, number>) => {
+      const valores = Object.values(mapa);
+      return valores.length > 0 ? valores.reduce((a, b) => a + b, 0) / valores.length : 0;
+    };
+    return {
+      porDia:    promedio(porDia),
+      porSemana: promedio(porSemana),
+      porMes:    promedio(porMesLocal),
+      diasConVentas:    Object.keys(porDia).length,
+      semanasConVentas: Object.keys(porSemana).length,
+      mesesConVentas:   Object.keys(porMesLocal).length,
+    };
+  }, [tickets]);
+
   // Solo productos con tickets reales — sin mezcla con datos viejos
   const todosProductos = useMemo(()=> rentabilidad.productos, [rentabilidad.productos]);
   const cards = verTodos ? todosProductos : todosProductos.slice(0,3);
@@ -493,6 +550,22 @@ export default function Estadisticas() {
       retiro:   { count: 0, facturacion: 0, ganancia: 0 },
     };
   }, [tickets, reservas]);
+
+  // ── Venta cruzada entre locales: productos "originarios" de un local
+  // que terminaron vendidos por el otro (stock/menú compartido) ────────
+  const crucesStats = useMemo(() => {
+    const porDireccion: Record<string, { localVendedor: Local; localOrigen: Local; cantidad: number; facturacion: number }> = {};
+    cruces.forEach((c: any) => {
+      const key = `${c.localVendedor}->${c.localOrigen}`;
+      if (!porDireccion[key]) porDireccion[key] = { localVendedor: c.localVendedor, localOrigen: c.localOrigen, cantidad: 0, facturacion: 0 };
+      porDireccion[key].cantidad    += c.cantidad;
+      porDireccion[key].facturacion += c.facturacion;
+    });
+    const filtrados = busquedaCruces.trim()
+      ? cruces.filter((c: any) => c.producto.toLowerCase().includes(busquedaCruces.trim().toLowerCase()))
+      : cruces;
+    return { direcciones: Object.values(porDireccion), filtrados };
+  }, [cruces, busquedaCruces]);
 
   // ── Estadísticas de Eventos ───────────────────────────────
   const eventosStats = useMemo(() => {
@@ -896,6 +969,23 @@ export default function Estadisticas() {
               </div>
             </div>
 
+            {/* Ganancia promedio por día / semana / mes — SOLO tickets reales */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              {[
+                { label: 'Ganancia promedio / día',    value: gananciaPromedios.porDia,    n: gananciaPromedios.diasConVentas,    unidad: 'días' },
+                { label: 'Ganancia promedio / semana', value: gananciaPromedios.porSemana, n: gananciaPromedios.semanasConVentas, unidad: 'semanas' },
+                { label: 'Ganancia promedio / mes',    value: gananciaPromedios.porMes,    n: gananciaPromedios.mesesConVentas,   unidad: 'meses' },
+              ].map(k => (
+                <div key={k.label} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
+                  <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">{k.label}</p>
+                  <p className="text-3xl font-black text-lila-oscuro mt-1">{gs(k.value)}</p>
+                  <p className="text-xs text-gray-400 font-semibold mt-1">
+                    {k.n > 0 ? `Promedio sobre ${k.n} ${k.unidad} con ventas` : 'Todavía sin ventas registradas'}
+                  </p>
+                </div>
+              ))}
+            </div>
+
             {/* ── CANALES: Mesas / Delivery / Reservas / A Retirar ── */}
             <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
               {[
@@ -927,6 +1017,81 @@ export default function Estadisticas() {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* ── VENTA CRUZADA ENTRE LOCALES ──────────────────── */}
+            <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+              <div className="flex items-center gap-3 px-5 py-4 border-b border-gray-100">
+                <div className="w-9 h-9 bg-gray-100 rounded-xl flex items-center justify-center shrink-0">
+                  <ArrowRightLeft size={18} className="text-gray-600"/>
+                </div>
+                <div>
+                  <p className="font-black text-gray-900">Venta Cruzada entre Locales</p>
+                  <p className="text-[10px] text-gray-400 font-bold uppercase tracking-widest">Productos de un local vendidos por el otro</p>
+                </div>
+                <div className="ml-auto flex items-center gap-2">
+                  <span className="bg-gray-100 text-gray-600 font-black text-xs px-2.5 py-1 rounded-full">
+                    {cruces.length} producto{cruces.length !== 1 ? 's' : ''}
+                  </span>
+                </div>
+              </div>
+
+              {cruces.length === 0 ? (
+                <div className="py-10 text-center text-gray-300 italic text-sm">
+                  Sin ventas cruzadas registradas todavía
+                </div>
+              ) : (
+                <div className="p-5 space-y-4">
+                  {/* Resumen por dirección */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {crucesStats.direcciones.map((d) => (
+                      <div key={`${d.localVendedor}-${d.localOrigen}`} className="bg-gray-50 rounded-2xl p-4 space-y-1">
+                        <p className="text-xs font-black text-gray-700 flex items-center gap-1.5 flex-wrap">
+                          <Store size={13} className="text-lila"/> {LOCAL_LABELS[d.localVendedor]}
+                          <ArrowRightLeft size={12} className="text-gray-400"/>
+                          vendió de {LOCAL_LABELS[d.localOrigen]}
+                        </p>
+                        <p className="text-xl font-black text-lila-oscuro">Gs. {Math.round(d.facturacion).toLocaleString('es-PY')}</p>
+                        <p className="text-[10px] text-gray-400 font-bold">{d.cantidad} unidades vendidas</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Tabla de detalle por producto */}
+                  <div className="space-y-2">
+                    <div className="relative">
+                      <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-300"/>
+                      <input type="text" placeholder="Buscar producto..." value={busquedaCruces}
+                        onChange={e => setBusquedaCruces(e.target.value)}
+                        className="w-full pl-9 pr-3 py-2 border border-gray-100 rounded-xl text-sm font-medium focus:ring-2 focus:ring-lila outline-none bg-gray-50" />
+                    </div>
+                    <div className="max-h-72 overflow-y-auto custom-scrollbar border border-gray-100 rounded-xl">
+                      <table className="w-full text-sm">
+                        <thead className="sticky top-0 bg-gray-50">
+                          <tr className="text-left">
+                            <th className="px-3 py-2 text-[9px] font-black text-gray-400 uppercase tracking-widest">Producto</th>
+                            <th className="px-3 py-2 text-[9px] font-black text-gray-400 uppercase tracking-widest">Vendido por</th>
+                            <th className="px-3 py-2 text-[9px] font-black text-gray-400 uppercase tracking-widest">Es de</th>
+                            <th className="px-3 py-2 text-right text-[9px] font-black text-gray-400 uppercase tracking-widest">Cant.</th>
+                            <th className="px-3 py-2 text-right text-[9px] font-black text-gray-400 uppercase tracking-widest">Facturación</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-50">
+                          {crucesStats.filtrados.map((c: any, i: number) => (
+                            <tr key={i} className="hover:bg-gray-50">
+                              <td className="px-3 py-2 font-bold text-gray-800">{c.producto}</td>
+                              <td className="px-3 py-2 text-gray-500">{LOCAL_LABELS[c.localVendedor as Local]}</td>
+                              <td className="px-3 py-2 text-gray-500">{LOCAL_LABELS[c.localOrigen as Local]}</td>
+                              <td className="px-3 py-2 text-right font-bold text-gray-700">{c.cantidad}</td>
+                              <td className="px-3 py-2 text-right font-black text-lila-oscuro">Gs. {Math.round(c.facturacion).toLocaleString('es-PY')}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* ── EVENTOS ─────────────────────────────────────── */}

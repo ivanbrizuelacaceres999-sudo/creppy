@@ -1,15 +1,18 @@
-import React, { useState, useEffect } from 'react';
-import { 
+import React, { useState, useEffect, useRef } from 'react';
+import {
   LayoutDashboard, UtensilsCrossed, ChefHat, Truck, Wallet,
   CalendarDays, Users, QrCode, LogOut, Menu as MenuIcon, X,
-  Package, ShoppingBag, BarChart3, Building2,
+  Package, ShoppingBag, ShoppingCart, BarChart3, Building2, Store, ChevronDown, Receipt,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { api, socket } from './api';
+import { api, socket, imprimirHTML, setSesion, registrarLog } from './api';
+import { Local, LOCAL_LABELS } from './types';
 import Mesas from './components/Mesas';
 import Cocina from './components/Cocina';
 import Delivery from './components/Delivery';
+import Ventas from './components/Ventas';
 import Caja from './components/Caja';
+import Tickets from './components/Tickets';
 import Reservas from './components/Reservas';
 import Usuarios from './components/Usuarios';
 import Stock from './components/Stock';
@@ -19,89 +22,89 @@ import Costos from './components/Costos';
 import Estadisticas from './components/Estadisticas';
 import AccesoMovil from './components/AccesoMovil';
 
-// ─── Ticket de cocina (compartido entre Mesas y Delivery) ────
-// Vive aquí para que el listener siempre esté activo aunque
-// el componente Mesas/Delivery esté desmontado.
-function generarHTMLCocina(datos: {
-  tipo: string;
-  referencia: string;
-  items: { consumicion: string; cantidad: number; agregados?: string[]; nota?: string }[];
-}): string {
-  const hora   = new Date().toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' });
-  const titulo = datos.tipo === 'delivery' ? `DELIVERY #${datos.referencia}`
-              :  datos.tipo === 'retiro'   ? `A RETIRAR #${datos.referencia}`
-              :                              `MESA ${datos.referencia}`;
-
-  const itemsHTML = datos.items.map(item => `
-    <div class="item">
-      <div class="row">
-        <span class="cant">${item.cantidad}x</span>
-        <span class="prod">${item.consumicion}</span>
-      </div>
-      ${item.agregados?.length ? `<div class="agr">+ ${item.agregados.join(', ')}</div>` : ''}
-      ${item.nota ? `<div class="nota">⚠ NOTA: ${item.nota}</div>` : ''}
-    </div>`).join('');
-
-  return `<!DOCTYPE html><html><head><meta charset="UTF-8"/>
-<style>
-  *{margin:0;padding:0;box-sizing:border-box;}
-  body{font-family:Arial,sans-serif;width:300px;margin:0 auto;padding:10px;}
-  .titulo{font-size:24px;font-weight:900;text-align:center;text-transform:uppercase;
-          border-bottom:3px solid #000;padding-bottom:6px;margin-bottom:4px;}
-  .hora{text-align:center;font-size:12px;color:#555;margin-bottom:10px;}
-  .item{border-bottom:1px dashed #aaa;padding:7px 0;}
-  .row{display:flex;align-items:baseline;gap:8px;}
-  .cant{font-size:26px;font-weight:900;min-width:40px;}
-  .prod{font-size:17px;font-weight:bold;}
-  .agr{font-size:12px;color:#444;margin-left:48px;margin-top:2px;}
-  .nota{font-size:14px;font-weight:900;background:#FFD600;color:#000;
-        margin-left:48px;margin-top:5px;padding:4px 8px;border-radius:4px;
-        border-left:4px solid #FF6B00;}
-  @media print{body{width:100%;}}
-</style></head><body>
-  <div class="titulo">${titulo}</div>
-  <div class="hora">🕐 ${hora}</div>
-  ${itemsHTML}
-</body></html>`;
-}
-
-type Section = 'mesas' | 'cocina' | 'delivery' | 'caja' | 'reservas' | 'usuarios' | 'insumos' | 'productos' | 'costos' | 'stock' | 'estadisticas' | 'acceso';
+type Section = 'mesas' | 'cocina' | 'delivery' | 'ventas' | 'caja' | 'tickets' | 'reservas' | 'usuarios' | 'insumos' | 'productos' | 'costos' | 'stock' | 'estadisticas' | 'acceso';
 
 export default function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [user, setUser] = useState<{ username: string; role: string } | null>(null);
+  // Local elegido tras loguearse (Creppy / Señor Mostaza). null = todavía no eligió.
+  const [local, setLocal] = useState<Local | null>(null);
+  const [showLocalMenu, setShowLocalMenu] = useState(false);
   const [activeSection, setActiveSection] = useState<Section>('mesas');
   const [isSidebarOpen, setIsSidebarOpen] = useState(window.innerWidth > 1024);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
+  const localMenuRef = useRef<HTMLDivElement>(null);
 
-  // ─── Listeners de impresión silenciosa ─────────────────────
-  // Viven en App para estar siempre activos sin importar qué sección
-  // esté abierta. Los dispositivos remotos (sin electronAPI) ignoran
-  // estos eventos — solo la PC principal con Electron imprime.
+  // Declarado acá arriba (antes de los `return` tempranos de login/selección
+  // de local) a propósito: los hooks de más abajo lo referencian, y en esos
+  // renders tempranos la función nunca llega a la parte de abajo del
+  // componente — si `allMenuItems` se declarara ahí, sería un ReferenceError
+  // de "acceso antes de inicialización" en la pantalla de login.
+  const allMenuItems = [
+    { id: 'mesas',        label: 'Mesas',         icon: UtensilsCrossed, adminOnly: false },
+    { id: 'cocina',       label: 'Cocina',         icon: ChefHat,         adminOnly: false },
+    { id: 'delivery',     label: 'Delivery',       icon: Truck,           adminOnly: false },
+    // Mostrador rápido — solo tiene sentido en Sgt. Pepper's (local 2)
+    { id: 'ventas',       label: 'Ventas',         icon: ShoppingCart,    adminOnly: false, onlyLocal: 'senor-mostaza' as Local },
+    { id: 'reservas',     label: 'Reservas',       icon: CalendarDays,    adminOnly: false },
+    { id: 'caja',         label: 'Caja',           icon: Wallet,          adminOnly: true  },
+    { id: 'tickets',       label: 'Tickets',        icon: Receipt,         adminOnly: true  },
+    { id: 'usuarios',     label: 'Usuarios',       icon: Users,           adminOnly: true  },
+    { id: 'insumos',      label: 'Insumos',        icon: Package,         adminOnly: true  },
+    { id: 'productos',    label: 'Productos',      icon: ShoppingBag,     adminOnly: true  },
+    { id: 'costos',       label: 'Costos',         icon: Building2,       adminOnly: true  },
+    { id: 'stock',        label: 'Stock',          icon: LayoutDashboard, adminOnly: true  },
+    { id: 'estadisticas', label: 'Estadisticas',   icon: BarChart3,       adminOnly: true  },
+    { id: 'acceso',       label: 'Red Movil',      icon: QrCode,          adminOnly: true  },
+  ];
+
+  const isAdmin = user?.role === 'admin';
+  const menuItems = allMenuItems.filter(item =>
+    (isAdmin || !item.adminOnly) && (!item.onlyLocal || item.onlyLocal === local)
+  );
+
+  // Nota: acá vivían los listeners globales de impresión por relay
+  // ('imprimir-ticket-cocina' / 'imprimir-ticket-cuenta'), que hacían que
+  // esta PC (o cualquier pestaña abierta) imprimiera una copia de pedidos
+  // generados en OTRO dispositivo. Se sacaron: con una impresora por
+  // dispositivo, cada componente (Mesas/Delivery/Ventas) ya imprime
+  // localmente lo suyo vía imprimirHTML() en api.ts — no hace falta ningún
+  // listener acá arriba.
+  //
+  // Excepción acotada: la PC con Electron es el servidor y el "puesto de
+  // impresión" de las comandas de los mozos (que no tienen impresora). En
+  // el instalado el server le pasa la comanda directo al proceso de
+  // Electron; este registro por socket es el respaldo para desarrollo,
+  // donde server y Electron corren por separado. No depende del usuario.
+  const esPuestoImpresion = Boolean((window as any).electronAPI?.imprimirHTMLDirecto);
+
   useEffect(() => {
-    const win = window as any;
-
-    // Ticket de cocina: emitido por el servidor cuando llega un pedido
-    const handleImprimirCocina = (datos: any) => {
-      if (!win.electronAPI?.imprimirHTMLDirecto) return;
-      win.electronAPI.imprimirHTMLDirecto(generarHTMLCocina(datos));
+    if (!esPuestoImpresion) return;
+    const registrar = () => socket.emit('registrar-puesto-impresion');
+    const imprimir = ({ html }: { html: string }) => {
+      imprimirHTML(html).catch(err => console.error('Error imprimiendo comanda remota:', err));
     };
-
-    // Ticket de cuenta: emitido por el servidor cuando un dispositivo
-    // remoto toca "Imprimir" en Mesas o Delivery
-    const handleImprimirCuenta = (html: string) => {
-      if (!win.electronAPI?.imprimirHTMLDirecto) return;
-      win.electronAPI.imprimirHTMLDirecto(html);
-    };
-
-    socket.on('imprimir-ticket-cocina', handleImprimirCocina);
-    socket.on('imprimir-ticket-cuenta', handleImprimirCuenta);
+    registrar();
+    // Si se corta la conexión, el server olvida el puesto: re-registrar al volver.
+    socket.on('connect', registrar);
+    socket.on('imprimir-remoto', imprimir);
     return () => {
-      socket.off('imprimir-ticket-cocina', handleImprimirCocina);
-      socket.off('imprimir-ticket-cuenta', handleImprimirCuenta);
+      socket.off('connect', registrar);
+      socket.off('imprimir-remoto', imprimir);
+      socket.emit('baja-puesto-impresion');
     };
+  }, [esPuestoImpresion]);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (localMenuRef.current && !localMenuRef.current.contains(e.target as Node)) {
+        setShowLocalMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
   }, []);
 
   useEffect(() => {
@@ -116,12 +119,23 @@ export default function App() {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
+  // Si el cajero cambia de local estando parado en una sección que solo
+  // aplica a otro local (ej. "Ventas", exclusiva de Sgt. Pepper's), volver
+  // a "Mesas" para no quedar en una pantalla que ya no corresponde.
+  useEffect(() => {
+    const seccionActual = allMenuItems.find(item => item.id === activeSection);
+    if (seccionActual?.onlyLocal && seccionActual.onlyLocal !== local) {
+      setActiveSection('mesas');
+    }
+  }, [local]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
     try {
       const result = await api.login(loginForm.username, loginForm.password);
       if (result.success) {
+        setSesion(result.username, result.rol);
         setIsLoggedIn(true);
         setUser({ username: result.username, role: result.rol });
       } else {
@@ -140,8 +154,11 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    registrarLog({ tipo: 'auditoria', accion: 'LOGOUT' });
+    setSesion('', '');
     setIsLoggedIn(false);
     setUser(null);
+    setLocal(null);
   };
 
   if (!isLoggedIn) {
@@ -190,23 +207,39 @@ export default function App() {
     );
   }
 
-  const allMenuItems = [
-    { id: 'mesas',        label: 'Mesas',         icon: UtensilsCrossed, adminOnly: false },
-    { id: 'cocina',       label: 'Cocina',         icon: ChefHat,         adminOnly: false },
-    { id: 'delivery',     label: 'Delivery',       icon: Truck,           adminOnly: false },
-    { id: 'reservas',     label: 'Reservas',       icon: CalendarDays,    adminOnly: false },
-    { id: 'caja',         label: 'Caja',           icon: Wallet,          adminOnly: true  },
-    { id: 'usuarios',     label: 'Usuarios',       icon: Users,           adminOnly: true  },
-    { id: 'insumos',      label: 'Insumos',        icon: Package,         adminOnly: true  },
-    { id: 'productos',    label: 'Productos',      icon: ShoppingBag,     adminOnly: true  },
-    { id: 'costos',       label: 'Costos',         icon: Building2,       adminOnly: true  },
-    { id: 'stock',        label: 'Stock',          icon: LayoutDashboard, adminOnly: true  },
-    { id: 'estadisticas', label: 'Estadisticas',   icon: BarChart3,       adminOnly: true  },
-    { id: 'acceso',       label: 'Red Movil',      icon: QrCode,          adminOnly: true  },
-  ];
-
-  const isAdmin = user?.role === 'admin';
-  const menuItems = allMenuItems.filter(item => isAdmin || !item.adminOnly);
+  // ── Elegir local (obligatorio tras loguearse) ────────────────
+  if (local === null) {
+    const LOCALES: Local[] = ['creppy', 'senor-mostaza'];
+    return (
+      <div className="min-h-screen bg-amarillo flex items-center justify-center p-4">
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="bg-lila p-8 rounded-3xl shadow-2xl w-full max-w-md text-white border-4 border-lila-oscuro space-y-6"
+        >
+          <div className="text-center">
+            <Store size={40} className="mx-auto mb-2 text-amarillo" />
+            <h1 className="font-display text-4xl text-amarillo drop-shadow-lg">¿En qué local trabajás hoy?</h1>
+            <p className="text-white/70 text-sm mt-1">Hola, {user?.username} — elegí tu local para continuar</p>
+          </div>
+          <div className="space-y-3">
+            {LOCALES.map((l) => (
+              <button
+                key={l}
+                onClick={() => setLocal(l)}
+                className="w-full bg-white text-lila-oscuro font-black py-4 rounded-xl text-xl hover:bg-amarillo transition-colors shadow-lg active:scale-95 flex items-center justify-center gap-2"
+              >
+                <Store size={20} /> {LOCAL_LABELS[l]}
+              </button>
+            ))}
+          </div>
+          <button onClick={handleLogout} className="w-full text-white/60 text-sm font-medium hover:text-white transition-colors">
+            Cerrar sesión
+          </button>
+        </motion.div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col lg:flex-row">
@@ -245,7 +278,24 @@ export default function App() {
                   <X size={24} />
                 </button>
               </div>
-              <nav className="flex-1 px-4 py-6 space-y-2 overflow-y-auto">
+              {/* Selector de local */}
+              <div className="px-4 pt-4">
+                <p className="text-[10px] font-black text-white/50 uppercase tracking-widest mb-1.5">Local</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(['creppy', 'senor-mostaza'] as Local[]).map((l) => (
+                    <button
+                      key={l}
+                      onClick={() => setLocal(l)}
+                      className={`py-2 rounded-xl text-xs font-black transition-all ${
+                        local === l ? 'bg-amarillo text-lila-oscuro' : 'bg-white/10 text-white/70 hover:bg-white/20'
+                      }`}
+                    >
+                      {LOCAL_LABELS[l]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <nav className="flex-1 px-4 py-6 space-y-2 overflow-y-auto sidebar-scrollbar">
                 {menuItems.map((item) => (
                   <button
                     key={item.id}
@@ -293,7 +343,7 @@ export default function App() {
         </div>
 
         {/* Nav — min-h-0 permite que flex shrink y el overflow-y-auto funcione */}
-        <nav className="flex-1 min-h-0 px-3 py-2 space-y-1 overflow-y-auto">
+        <nav className="flex-1 min-h-0 px-3 py-2 space-y-1 overflow-y-auto sidebar-scrollbar">
           {menuItems.map((item) => (
             <button
               key={item.id}
@@ -335,6 +385,30 @@ export default function App() {
             {menuItems.find(i => i.id === activeSection)?.label}
           </h1>
           <div className="flex items-center gap-4">
+            {/* Selector de local */}
+            <div className="relative" ref={localMenuRef}>
+              <button
+                onClick={() => setShowLocalMenu(v => !v)}
+                className="flex items-center gap-2 bg-lila-suave text-lila-oscuro font-bold px-3 py-2 rounded-xl hover:bg-lila hover:text-white transition-colors text-sm"
+              >
+                <Store size={16} /> {LOCAL_LABELS[local]} <ChevronDown size={14} />
+              </button>
+              {showLocalMenu && (
+                <div className="absolute right-0 mt-1 bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden z-50 min-w-[160px]">
+                  {(['creppy', 'senor-mostaza'] as Local[]).map((l) => (
+                    <button
+                      key={l}
+                      onClick={() => { setLocal(l); setShowLocalMenu(false); }}
+                      className={`w-full text-left px-4 py-2.5 text-sm font-bold transition-colors ${
+                        local === l ? 'bg-lila-suave text-lila-oscuro' : 'text-gray-600 hover:bg-gray-50'
+                      }`}
+                    >
+                      {LOCAL_LABELS[l]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="text-right hidden sm:block">
               <p className="text-sm font-bold text-gray-900">{user?.username}</p>
               <p className="text-xs text-gray-500 uppercase tracking-wider">{user?.role}</p>
@@ -354,17 +428,19 @@ export default function App() {
               exit={{ opacity: 0, y: -10 }}
               transition={{ duration: 0.2 }}
             >
-              {activeSection === 'mesas'        && <Mesas userRole={user?.role || 'mozo'} />}
+              {activeSection === 'mesas'        && <Mesas userRole={user?.role || 'mozo'} usuario={user?.username || ''} local={local} />}
               {activeSection === 'cocina'       && <Cocina />}
-              {activeSection === 'delivery'     && <Delivery userRole={user?.role || 'mozo'} />}
-              {activeSection === 'caja'         && <Caja />}
+              {activeSection === 'delivery'     && <Delivery userRole={user?.role || 'mozo'} usuario={user?.username || ''} local={local} />}
+              {activeSection === 'ventas' && local === 'senor-mostaza' && <Ventas userRole={user?.role || 'mozo'} local={local} />}
+              {activeSection === 'caja'         && <Caja local={local} />}
+              {activeSection === 'tickets'      && <Tickets local={local} />}
               {activeSection === 'reservas'     && <Reservas />}
               {activeSection === 'usuarios'     && <Usuarios />}
               {activeSection === 'insumos'      && <Insumos />}
-              {activeSection === 'productos'    && <Productos />}
+              {activeSection === 'productos'    && <Productos localActivo={local} />}
               {activeSection === 'costos'       && <Costos />}
               {activeSection === 'stock'        && <Stock />}
-              {activeSection === 'estadisticas' && <Estadisticas />}
+              {activeSection === 'estadisticas' && <Estadisticas local={local} />}
               {activeSection === 'acceso'       && <AccesoMovil />}
             </motion.div>
           </AnimatePresence>

@@ -11,7 +11,7 @@ import { api, socket, imprimirHTML } from '../api';
 const formatGs = (n: number) =>
   Math.round(n || 0).toLocaleString('es-PY').replace(/,/g, '.');
 
-const METODOS_PAGO = ['Efectivo', 'QR', 'Tarjeta Débito', 'Tarjeta Crédito', 'Transferencia', 'Sin definir'];
+const METODOS_PAGO = ['Efectivo', 'QR', 'Tarjeta Débito', 'Tarjeta Crédito', 'Tarjeta Socio', 'Transferencia', 'Sin definir'];
 
 // ─── Ticket con logo (igual que Mesas) ──────────────────────
 function generarTicketReserva(r: any): string {

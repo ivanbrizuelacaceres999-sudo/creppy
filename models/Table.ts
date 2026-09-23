@@ -8,7 +8,14 @@ const ActiveTableSchema = new mongoose.Schema({
   numero: {
     type: Number,
     required: true,
-    unique: true,
+  },
+
+  // 'creppy' | 'senor-mostaza' — cada local tiene su propio grid de mesas.
+  local: {
+    type: String,
+    enum: ['creppy', 'senor-mostaza'],
+    required: true,
+    default: 'creppy',
   },
 
   nombre: {
@@ -81,5 +88,8 @@ const ActiveTableSchema = new mongoose.Schema({
   collection: 'mesas_activas',
   timestamps: true,
 });
+
+// Numeración propia por local: la misma "Mesa 5" existe una vez por local.
+ActiveTableSchema.index({ numero: 1, local: 1 }, { unique: true });
 
 export const ActiveTable = mongoose.model('ActiveTable', ActiveTableSchema, 'mesas_activas');
